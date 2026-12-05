@@ -592,8 +592,12 @@ def admin_user_manage(request, user_id):
                 .values_list("ip_address", flat=True)
                 .distinct()[:10]
             )
-            for ip in set(ip_candidates + ["127.0.0.1"]):
-                ratelimit.reset_ip(ip, [target.username, target.email])
+            extra_ips = [ratelimit.client_ip(request)]
+            if settings.DEBUG:
+                extra_ips.append("127.0.0.1")
+            for ip in set(ip_candidates + extra_ips):
+                if ip:
+                    ratelimit.reset_ip(ip, [target.username, target.email])
             log_event(
                 request,
                 SecurityEvent.ADMIN_SECURITY_OVERRIDE,
@@ -1395,7 +1399,10 @@ def admin_security(request):
         .order_by("-timestamp")[:50]
     )
     candidate_ips = []
-    for ip in ["127.0.0.1", ratelimit.client_ip(request)] + recent_ips:
+    seed_ips = [ratelimit.client_ip(request)]
+    if settings.DEBUG:
+        seed_ips.append("127.0.0.1")
+    for ip in seed_ips + recent_ips:
         if ip and ip not in candidate_ips:
             candidate_ips.append(ip)
 
@@ -1466,7 +1473,10 @@ def admin_reset_ratelimit(request):
                 .values_list("ip_address", flat=True)
                 .distinct()[:10]
             )
-            for cand_ip in set(ip_candidates + ["127.0.0.1", ratelimit.client_ip(request)]):
+            extra_ips = [ratelimit.client_ip(request)]
+            if settings.DEBUG:
+                extra_ips.append("127.0.0.1")
+            for cand_ip in set(ip_candidates + extra_ips):
                 if cand_ip:
                     ratelimit.reset_ip(cand_ip, [target.username, target.email])
             log_event(

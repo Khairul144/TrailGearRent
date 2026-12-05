@@ -12,19 +12,52 @@ melewati restart `runserver`.
 """
 
 import hashlib
+import ipaddress
 
 from django.conf import settings
 from django.core.cache import cache
 
 
-def client_ip(request):
-    """Ambil IP klien.
+def _valid_ip(raw):
+    """Validasi dan normalisasi alamat IPv4/IPv6; kembalikan None jika tidak valid."""
+    candidate = (raw or "").strip()
+    if not candidate:
+        return None
+    try:
+        return str(ipaddress.ip_address(candidate))
+    except ValueError:
+        return None
 
-    Sengaja hanya memakai REMOTE_ADDR: header X-Forwarded-For mudah dipalsukan
-    dan akan membuat rate limit bisa dilewati. Jika nanti deploy di belakang
-    reverse proxy tepercaya, aktifkan pembacaan XFF secara eksplisit.
+
+def client_ip(request):
+    """Ambil IP klien secara aman (mendukung 1 hop Nginx maupun 2 hop Load Balancer).
+
+    Header X-Real-IP / X-Forwarded-For HANYA dipercaya apabila REMOTE_ADDR
+    terdaftar di settings.TRUSTED_PROXY_IPS. Selain itu (koneksi langsung atau
+    proxy tak tepercaya), header proxy diabaikan total untuk mencegah IP spoofing.
     """
-    return request.META.get("REMOTE_ADDR") or "0.0.0.0"
+    remote_addr = _valid_ip(request.META.get("REMOTE_ADDR")) or "0.0.0.0"
+    trusted_raw = getattr(settings, "TRUSTED_PROXY_IPS", set()) or set()
+    trusted = {ip for ip in (_valid_ip(t) for t in trusted_raw) if ip}
+
+    if trusted and remote_addr in trusted:
+        # 1. Jika X-Forwarded-For tersedia, pindai dari kanan ke kiri dan lewati
+        #    semua IP trusted proxy (aman untuk multi-hop: Client -> LB -> Web -> Django).
+        xff = (request.META.get("HTTP_X_FORWARDED_FOR") or "").strip()
+        if xff:
+            parts = [ip for ip in (_valid_ip(p) for p in xff.split(",")) if ip]
+            for ip in reversed(parts):
+                if ip not in trusted:
+                    return ip
+            if parts:
+                return parts[0]
+
+        # 2. Fallback ke X-Real-IP (di-set langsung oleh Nginx dengan $remote_addr).
+        real_ip = _valid_ip(request.META.get("HTTP_X_REAL_IP"))
+        if real_ip:
+            return real_ip
+
+    return remote_addr
 
 
 def identity_hash(identifier):

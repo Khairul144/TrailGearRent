@@ -1896,6 +1896,126 @@ class AdminDashboardComprehensiveSecurityTests(TestCase):
         self.assertIn("'=CMD|", csv_body)
 
 
+class DeploymentReadinessTests(TestCase):
+    """Verifikasi kesiapan deploy produksi multi-VM (reverse proxy/LB, error pages, font lokal)."""
+
+    def _make_request(self, remote_addr="127.0.0.1", xff=None, real_ip=None):
+        from django.test import RequestFactory
+
+        meta = {"REMOTE_ADDR": remote_addr}
+        if xff is not None:
+            meta["HTTP_X_FORWARDED_FOR"] = xff
+        if real_ip is not None:
+            meta["HTTP_X_REAL_IP"] = real_ip
+        return RequestFactory().get("/login/", **meta)
+
+    @override_settings(TRUSTED_PROXY_IPS=set())
+    def test_client_ip_ignores_proxy_headers_when_no_trusted_proxy(self):
+        from . import ratelimit
+
+        req = self._make_request(
+            remote_addr="203.0.113.50",
+            xff="198.51.100.1",
+            real_ip="198.51.100.2",
+        )
+        self.assertEqual(ratelimit.client_ip(req), "203.0.113.50")
+
+    @override_settings(TRUSTED_PROXY_IPS={"127.0.0.1"})
+    def test_client_ip_ignores_spoof_from_untrusted_remote_addr(self):
+        from . import ratelimit
+
+        req = self._make_request(
+            remote_addr="198.51.100.99",
+            xff="1.2.3.4",
+            real_ip="5.6.7.8",
+        )
+        self.assertEqual(ratelimit.client_ip(req), "198.51.100.99")
+
+    @override_settings(TRUSTED_PROXY_IPS={"127.0.0.1"})
+    def test_client_ip_single_hop_nginx_anti_spoofing(self):
+        from . import ratelimit
+
+        # Penyerang menyisipkan 1.2.3.4 di sisi kiri; Nginx menambahkan IP asli di sisi kanan.
+        req = self._make_request(
+            remote_addr="127.0.0.1",
+            xff="1.2.3.4, 203.0.113.77",
+        )
+        self.assertEqual(ratelimit.client_ip(req), "203.0.113.77")
+
+        # Fallback X-Real-IP jika XFF tidak ada.
+        req_real = self._make_request(
+            remote_addr="127.0.0.1",
+            real_ip="203.0.113.88",
+        )
+        self.assertEqual(ratelimit.client_ip(req_real), "203.0.113.88")
+
+    @override_settings(TRUSTED_PROXY_IPS={"127.0.0.1", "10.10.0.5"})
+    def test_client_ip_two_hop_load_balancer_to_nginx(self):
+        from . import ratelimit
+
+        # Alur: Client (203.0.113.42) -> VM LB (10.10.0.5) -> VM Web Nginx (127.0.0.1) -> Django
+        req = self._make_request(
+            remote_addr="127.0.0.1",
+            xff="9.9.9.9, 203.0.113.42, 10.10.0.5",
+        )
+        self.assertEqual(ratelimit.client_ip(req), "203.0.113.42")
+
+    @override_settings(TRUSTED_PROXY_IPS={"127.0.0.1"})
+    def test_client_ip_rejects_malformed_header_values(self):
+        from . import ratelimit
+
+        req = self._make_request(
+            remote_addr="127.0.0.1",
+            xff="not-an-ip; DROP TABLE",
+            real_ip="invalid_ip_value",
+        )
+        self.assertEqual(ratelimit.client_ip(req), "127.0.0.1")
+
+    def test_minimal_error_templates_hide_internal_info_and_external_fonts(self):
+        from django.template.loader import render_to_string
+
+        for tpl in ("400.html", "403.html", "404.html", "500.html", "accounts/403.html"):
+            rendered = render_to_string(tpl).lower()
+            self.assertNotIn("dashboard", rendered, f"{tpl} tidak boleh menyebut dashboard")
+            self.assertNotIn("admin", rendered, f"{tpl} tidak boleh menyebut admin")
+            self.assertNotIn("kasir", rendered, f"{tpl} tidak boleh menyebut kasir")
+            self.assertNotIn("fonts.googleapis.com", rendered)
+            self.assertNotIn("fonts.gstatic.com", rendered)
+
+    def test_no_external_google_fonts_and_local_urbanist_assets_exist(self):
+        from pathlib import Path
+        from django.conf import settings as dj_settings
+
+        templates_root = Path(dj_settings.BASE_DIR) / "templates"
+        for html_file in templates_root.rglob("*.html"):
+            content = html_file.read_text(encoding="utf-8")
+            self.assertNotIn("fonts.googleapis.com", content, f"Masih ada Google Fonts di {html_file}")
+            self.assertNotIn("fonts.gstatic.com", content, f"Masih ada fonts.gstatic.com di {html_file}")
+
+        fonts_css = Path(dj_settings.BASE_DIR) / "static" / "css" / "fonts.css"
+        latin_woff2 = Path(dj_settings.BASE_DIR) / "static" / "assets" / "fonts" / "urbanist-latin.woff2"
+        latin_ext_woff2 = Path(dj_settings.BASE_DIR) / "static" / "assets" / "fonts" / "urbanist-latin-ext.woff2"
+        self.assertTrue(fonts_css.is_file())
+        self.assertTrue(latin_woff2.is_file())
+        self.assertTrue(latin_ext_woff2.is_file())
+        self.assertEqual(latin_woff2.read_bytes()[:4], b"wOF2")
+        self.assertEqual(latin_ext_woff2.read_bytes()[:4], b"wOF2")
+
+    def test_admin_security_template_does_not_hardcode_loopback_input(self):
+        from pathlib import Path
+        from django.conf import settings as dj_settings
+
+        sec_tpl = (
+            Path(dj_settings.BASE_DIR)
+            / "templates"
+            / "accounts"
+            / "admin"
+            / "security.html"
+        ).read_text(encoding="utf-8")
+        self.assertNotIn('value="127.0.0.1"', sec_tpl)
+
+
+
 
 
 

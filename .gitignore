@@ -12,10 +12,14 @@ env/
 __pycache__/
 *.py[cod]
 *.egg-info/
+.pytest_cache/
+.coverage
+htmlcov/
 
 # Django
 *.log
 db.sqlite3
+db.sqlite3-journal
 staticfiles/
 logs/
 .cache/
@@ -23,6 +27,9 @@ logs/
 media/
 backup_data_local.json
 *.json.bak
+*.sql
+*.bak
+*.tmp
 
 # Agent / IDE / OS
 .agents/
@@ -31,3 +38,13 @@ skills-lock.json
 .idea/
 Thumbs.db
 desktop.ini
+.DS_Store
+
+# Praktikum, laporan, plan & rencana
+praktikum*/
+docs/
+plans/
+rencana/
+*plan*.md
+*rencana*.md
+*laporan*.md

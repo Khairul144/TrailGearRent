@@ -90,6 +90,7 @@ TEMPLATES = [
                 'django.template.context_processors.request',
                 'django.contrib.auth.context_processors.auth',
                 'django.contrib.messages.context_processors.messages',
+                'config.context_processors.site_info',
                 'accounts.context_processors.roles',
                 'catalog.context_processors.nav_categories',
                 'rentals.context_processors.cart_summary',
@@ -108,6 +109,17 @@ WSGI_APPLICATION = 'config.wsgi.application'
 # Database lama "TrailGear" (sudah terlanjur memakai auth.User default)
 # dibiarkan utuh dan tidak dipakai oleh proyek ini.
 
+DB_OPTIONS = {
+    "connect_timeout": 10,
+}
+_db_sslmode = os.environ.get("DB_SSLMODE", "").strip()
+if _db_sslmode:
+    # Di produksi 2-tier (VM Web -> VM DB): gunakan require / verify-ca / verify-full
+    DB_OPTIONS["sslmode"] = _db_sslmode
+_db_sslrootcert = os.environ.get("DB_SSLROOTCERT", "").strip()
+if _db_sslrootcert:
+    DB_OPTIONS["sslrootcert"] = _db_sslrootcert
+
 DATABASES = {
     "default": {
         "ENGINE": "django.db.backends.postgresql",
@@ -116,10 +128,8 @@ DATABASES = {
         "PASSWORD": os.environ.get("DB_PASSWORD", ""),
         "HOST": os.environ.get("DB_HOST", "127.0.0.1"),
         "PORT": os.environ.get("DB_PORT", "5432"),
-        "CONN_MAX_AGE": 60,
-        "OPTIONS": {
-            "connect_timeout": 10,
-        },
+        "CONN_MAX_AGE": env_int("DB_CONN_MAX_AGE", 60),
+        "OPTIONS": DB_OPTIONS,
     }
 }
 
@@ -215,22 +225,58 @@ X_FRAME_OPTIONS = "DENY"
 SECURE_SSL_REDIRECT = env_bool("DJANGO_SECURE_SSL_REDIRECT", False)
 SECURE_HSTS_SECONDS = env_int("DJANGO_SECURE_HSTS_SECONDS", 0)
 SECURE_HSTS_INCLUDE_SUBDOMAINS = SECURE_HSTS_SECONDS > 0
-SECURE_HSTS_PRELOAD = False
+SECURE_HSTS_PRELOAD = env_bool("DJANGO_SECURE_HSTS_PRELOAD", False)
+
+# Reverse Proxy / Load Balancer (Nginx -> Gunicorn -> Django)
+# Aktifkan DJANGO_BEHIND_PROXY=True hanya jika di belakang proxy tepercaya
+# agar request.is_secure() mengenali terminasi HTTPS & mencegah redirect loop.
+if env_bool("DJANGO_BEHIND_PROXY", False):
+    SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
+
+# Daftar IP proxy/LB tepercaya yang boleh meneruskan X-Real-IP / X-Forwarded-For.
+# Kosong secara default (dev langsung); di produksi isi mis. "127.0.0.1,::1"
+# atau tambahkan IP privat VM Load Balancer.
+TRUSTED_PROXY_IPS = {
+    ip.strip()
+    for ip in os.environ.get("DJANGO_TRUSTED_PROXY_IPS", "").split(",")
+    if ip.strip()
+}
+
+# Kontrol eksposur Django Admin bawaan (/admin/).
+# Di produksi (DEBUG=False) otomatis mati agar tidak terekspos ke scanner publik
+# (seluruh operasional sudah memakai /dashboard/admin/).
+ENABLE_DJANGO_ADMIN = env_bool("DJANGO_ENABLE_ADMIN", DEBUG)
+DJANGO_ADMIN_URL = (
+    os.environ.get("DJANGO_ADMIN_URL", "admin/").strip("/") + "/"
+)
 
 
-# Cache (dipakai rate limiting). Bukan LocMem supaya counter bertahan
-# melewati restart runserver.
+# Cache (dipakai rate limiting).
+# Default lokal: FileBasedCache agar counter bertahan melewati restart runserver.
+# Produksi multi-worker / multi-VM (Load Balancer): set DJANGO_CACHE_BACKEND=db
+# lalu jalankan `python manage.py createcachetable` (100% built-in Django, tanpa Redis).
 
 CACHE_DIR = BASE_DIR / ".cache"
 CACHE_DIR.mkdir(parents=True, exist_ok=True)
-CACHES = {
-    "default": {
-        "BACKEND": "django.core.cache.backends.filebased.FileBasedCache",
-        "LOCATION": str(CACHE_DIR),
-        "TIMEOUT": 300,
-        "OPTIONS": {"MAX_ENTRIES": 5000},
+_cache_backend = os.environ.get("DJANGO_CACHE_BACKEND", "file").strip().lower()
+if _cache_backend == "db":
+    CACHES = {
+        "default": {
+            "BACKEND": "django.core.cache.backends.db.DatabaseCache",
+            "LOCATION": os.environ.get("DJANGO_CACHE_TABLE", "trailgear_rate_limit_cache"),
+            "TIMEOUT": 300,
+            "OPTIONS": {"MAX_ENTRIES": 10000},
+        }
     }
-}
+else:
+    CACHES = {
+        "default": {
+            "BACKEND": "django.core.cache.backends.filebased.FileBasedCache",
+            "LOCATION": str(CACHE_DIR),
+            "TIMEOUT": 300,
+            "OPTIONS": {"MAX_ENTRIES": 5000},
+        }
+    }
 
 # Rate limiting (sementara per IP, bukan permanent ban)
 RATE_LIMIT_REGISTER_ATTEMPTS = env_int("RATE_LIMIT_REGISTER_ATTEMPTS", 3)
@@ -254,6 +300,26 @@ PASSWORD_MAX_AGE_DAYS = env_int("PASSWORD_MAX_AGE_DAYS", 30)  # hari
 
 LOG_DIR = BASE_DIR / "logs"
 LOG_DIR.mkdir(parents=True, exist_ok=True)
+_use_watched_log = env_bool("DJANGO_LOG_USE_WATCHED", False)
+
+_security_file_handler = (
+    {
+        # Aman untuk multi-worker Gunicorn di Ubuntu Server bersama logrotate native.
+        "class": "logging.handlers.WatchedFileHandler",
+        "filename": str(LOG_DIR / "security.log"),
+        "encoding": "utf-8",
+        "formatter": "security",
+    }
+    if _use_watched_log
+    else {
+        "class": "logging.handlers.RotatingFileHandler",
+        "filename": str(LOG_DIR / "security.log"),
+        "maxBytes": 5 * 1024 * 1024,
+        "backupCount": 3,
+        "encoding": "utf-8",
+        "formatter": "security",
+    }
+)
 
 LOGGING = {
     "version": 1,
@@ -267,14 +333,7 @@ LOGGING = {
         },
     },
     "handlers": {
-        "security_file": {
-            "class": "logging.handlers.RotatingFileHandler",
-            "filename": str(LOG_DIR / "security.log"),
-            "maxBytes": 5 * 1024 * 1024,
-            "backupCount": 3,
-            "encoding": "utf-8",
-            "formatter": "security",
-        },
+        "security_file": _security_file_handler,
         "console": {
             "class": "logging.StreamHandler",
             "formatter": "verbose",
@@ -334,10 +393,19 @@ FILE_UPLOAD_MAX_MEMORY_SIZE = 5 * 1024 * 1024
 DATA_UPLOAD_MAX_MEMORY_SIZE = 6 * 1024 * 1024
 
 
-# Email (belum dipakai: registrasi tanpa verifikasi email)
+# Email (belum dipakai: registrasi tanpa verifikasi email).
+# Di produksi (DEBUG=False) gunakan smtp.EmailBackend bawaan Django agar
+# `manage.py check --deploy` bersih (0 errors, tanpa mail.E001); tidak membuka
+# koneksi jaringan selama send_mail() tidak dipanggil.
+
+_default_email_backend = (
+    "django.core.mail.backends.console.EmailBackend"
+    if DEBUG
+    else "django.core.mail.backends.smtp.EmailBackend"
+)
 
 MAILERS = {
-    'default': {
-        'BACKEND': 'django.core.mail.backends.console.EmailBackend',
+    "default": {
+        "BACKEND": os.environ.get("DJANGO_EMAIL_BACKEND", _default_email_backend),
     },
 }
