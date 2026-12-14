@@ -441,7 +441,12 @@ def set_order_status(order: RentalOrder, new_status: str, actor=None) -> RentalO
             order.stock_deducted = False
 
         order.status = new_status
-        order.save(update_fields=["status", "stock_deducted", "updated_at"])
+        update_fields = ["status", "stock_deducted", "updated_at"]
+        if order.apply_id_card_redaction():
+            update_fields.extend(
+                ["id_card_number", "id_card_hash", "id_card_last4", "id_card_masked_at"]
+            )
+        order.save(update_fields=update_fields)
     return order
 
 
@@ -598,21 +603,24 @@ def complete_return(
         order.returned_by_staff = actor if getattr(actor, "is_authenticated", False) else None
         order.status = RentalOrder.Status.KEMBALI
         order.stock_deducted = False
-        order.save(
-            update_fields=[
-                "actual_return_date",
-                "overdue_days",
-                "overdue_fine",
-                "damage_fine",
-                "total_fine",
-                "fine_payment_status",
-                "return_notes",
-                "returned_by_staff",
-                "status",
-                "stock_deducted",
-                "updated_at",
-            ]
-        )
+        update_fields = [
+            "actual_return_date",
+            "overdue_days",
+            "overdue_fine",
+            "damage_fine",
+            "total_fine",
+            "fine_payment_status",
+            "return_notes",
+            "returned_by_staff",
+            "status",
+            "stock_deducted",
+            "updated_at",
+        ]
+        if order.apply_id_card_redaction():
+            update_fields.extend(
+                ["id_card_number", "id_card_hash", "id_card_last4", "id_card_masked_at"]
+            )
+        order.save(update_fields=update_fields)
     return order
 
 
@@ -637,7 +645,12 @@ def settle_fine(order: RentalOrder, actor) -> RentalOrder:
         if order.fine_payment_status == RentalOrder.FinePaymentStatus.LUNAS:
             raise ReturnValidationError("Denda pesanan ini sudah lunas.")
         order.fine_payment_status = RentalOrder.FinePaymentStatus.LUNAS
-        order.save(update_fields=["fine_payment_status", "updated_at"])
+        update_fields = ["fine_payment_status", "updated_at"]
+        if order.apply_id_card_redaction():
+            update_fields.extend(
+                ["id_card_number", "id_card_hash", "id_card_last4", "id_card_masked_at"]
+            )
+        order.save(update_fields=update_fields)
     return order
 
 
@@ -669,7 +682,12 @@ def cancel_order_by_customer(order: RentalOrder, actor) -> RentalOrder:
             order.stock_deducted = False
 
         order.status = RentalOrder.Status.DIBATALKAN
-        order.save(update_fields=["status", "stock_deducted", "updated_at"])
+        update_fields = ["status", "stock_deducted", "updated_at"]
+        if order.apply_id_card_redaction():
+            update_fields.extend(
+                ["id_card_number", "id_card_hash", "id_card_last4", "id_card_masked_at"]
+            )
+        order.save(update_fields=update_fields)
     return order
 
 

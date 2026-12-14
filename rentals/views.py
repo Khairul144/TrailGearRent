@@ -20,6 +20,7 @@ from accounts.permissions import role_required
 from accounts.roles import ROLE_ADMIN, ROLE_CASHIER, has_role
 from accounts.security import log_event
 from catalog.models import Product
+from config.crypto import blind_index, build_nik_lookup_q, build_phone_lookup_q
 
 from . import services
 from .constants import BANK_ACCOUNTS, PAYMENT_INSTRUCTIONS, WHATSAPP_NUMBER
@@ -588,7 +589,7 @@ def staff_order_lookup(request):
     )
     order = base_qs.filter(order_code__iexact=candidate_code).first()
     if order is None and re.fullmatch(r"\d{16}", raw_q):
-        order = base_qs.filter(id_card_number=raw_q).order_by("-created_at").first()
+        order = base_qs.filter(id_card_hash=blind_index("nik", raw_q)).order_by("-created_at").first()
     if order is None:
         order = (
             base_qs.filter(order_code__icontains=raw_q)
@@ -616,7 +617,7 @@ def staff_order_lookup(request):
                 "ok": True,
                 "order_code": order.order_code,
                 "full_name": order.full_name,
-                "id_card_number": order.id_card_number,
+                "id_card_number": order.masked_id_card_number,
                 "phone_number": order.phone_number,
                 "status": order.status,
                 "status_display": order.get_status_display(),

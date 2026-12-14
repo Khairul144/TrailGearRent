@@ -6,7 +6,9 @@ SQL injection, XSS, authorization, dan session handling.
 Jalankan:  python manage.py test accounts -v 2
 """
 
+import importlib.util
 import re
+import unittest
 from datetime import timedelta
 
 from django.conf import settings
@@ -67,9 +69,9 @@ class RegistrationTests(BaseAuthTest):
         self.assertEqual(user.first_name, "Budi")
         self.assertFalse(user.is_staff)
         self.assertFalse(user.is_superuser)
-        # Password di-hash Django, bukan plaintext.
+        # Password di-hash Django (Argon2id), bukan plaintext.
         self.assertNotEqual(user.password, GOOD_PASSWORD)
-        self.assertTrue(user.password.startswith("pbkdf2_sha256$"))
+        self.assertTrue(user.password.startswith("argon2$"))
         self.assertTrue(user.check_password(GOOD_PASSWORD))
         # Langsung terautentikasi
         self.assertEqual(int(self.client.session["_auth_user_id"]), user.pk)
@@ -476,7 +478,7 @@ class SecurityTests(BaseAuthTest):
         a = self.make_user(username="salt1", email="salt1@example.com")
         b = self.make_user(username="salt2", email="salt2@example.com")
         self.assertNotEqual(a.password, b.password)  # salt berbeda
-        self.assertTrue(a.password.startswith("pbkdf2_sha256$"))
+        self.assertTrue(a.password.startswith("argon2$"))
 
     def test_no_jwt_dependency(self):
         self.assertNotIn("rest_framework", settings.INSTALLED_APPS)
@@ -1333,7 +1335,8 @@ class CashierCustomersPageTests(TestCase):
         response = self.client.get(reverse("accounts:cashier_customers"))
         self.assertEqual(response.status_code, 200)
         self.assertContains(response, "pelanggan_a")
-        self.assertContains(response, "3301234567890001")
+        self.assertContains(response, "3301********0001")
+        self.assertNotContains(response, "3301234567890001")
         self.assertContains(response, "081200000001")
         self.assertContains(response, "Selalu Tepat Waktu")
         self.assertContains(response, "Pernah Terlambat")
@@ -1357,6 +1360,15 @@ class CashierCustomersPageTests(TestCase):
         )
         self.assertContains(response, "pelanggan_a")
         self.assertNotContains(response, "pelanggan_b")
+
+        resp_last4 = self.client.get(
+            reverse("accounts:cashier_customers"), {"q": "0002"}
+        )
+        self.assertContains(resp_last4, "pelanggan_b")
+        resp_62 = self.client.get(
+            reverse("accounts:cashier_customers"), {"q": "+6281200000001"}
+        )
+        self.assertContains(resp_62, "pelanggan_a")
 
     def test_tab_active_and_overdue_filters(self):
         self.client.force_login(self.cashier)
@@ -2013,6 +2025,208 @@ class DeploymentReadinessTests(TestCase):
             / "security.html"
         ).read_text(encoding="utf-8")
         self.assertNotIn('value="127.0.0.1"', sec_tpl)
+
+
+@unittest.skipUnless(
+    importlib.util.find_spec("accounts.honeypot") is not None,
+    "Modul accounts.honeypot tidak tersedia (di-ignore dari repo).",
+)
+class HoneypotTrapTests(TestCase):
+    """Pengujian HTTP Honey-Paths (/phpmyadmin/, /wp-login.php, /backup.sql)."""
+
+    def setUp(self):
+        cache.clear()
+
+    def test_phpmyadmin_get_and_post_logs_event_without_password(self):
+        resp_get = self.client.get("/phpmyadmin/")
+        self.assertEqual(resp_get.status_code, 200)
+        self.assertContains(resp_get, "php")
+        self.assertEqual(resp_get["X-Robots-Tag"], "noindex, nofollow")
+
+        resp_post = self.client.post(
+            "/phpmyadmin/",
+            {"pma_username": "root_hacker", "pma_password": "RahasiaScanner999!"},
+        )
+        self.assertEqual(resp_post.status_code, 401)
+        self.assertContains(resp_post, "Access denied", status_code=401)
+
+        events = SecurityEvent.objects.filter(description__startswith="[HONEYPOT]")
+        self.assertEqual(events.count(), 2)
+        latest = events.first()
+        self.assertEqual(latest.event_type, SecurityEvent.ACCESS_DENIED)
+        self.assertEqual(latest.status, SecurityEvent.STATUS_BLOCKED)
+        self.assertIn("attempted_user='root_hacker'", latest.description)
+        self.assertNotIn("RahasiaScanner999!", latest.description)
+
+    def test_wp_login_and_probe_traps_logged(self):
+        resp_wp = self.client.post(
+            "/wp-login.php",
+            {"log": "wp_admin_bot", "pwd": "SecretBotPass123!"},
+        )
+        self.assertEqual(resp_wp.status_code, 401)
+        self.assertContains(resp_wp, "Remember Me", status_code=401)
+        self.assertContains(resp_wp, "wp_admin_bot", status_code=401)
+        resp_lost = self.client.get("/wp-login.php?action=lostpassword")
+        self.assertEqual(resp_lost.status_code, 200)
+        self.assertContains(resp_lost, "Get New Password")
+        resp_sql = self.client.get("/backup.sql")
+        self.assertEqual(resp_sql.status_code, 403)
+        resp_xml = self.client.get("/xmlrpc.php")
+        self.assertEqual(resp_xml.status_code, 405)
+
+        descs = list(
+            SecurityEvent.objects.filter(description__startswith="[HONEYPOT]").values_list(
+                "description", flat=True
+            )
+        )
+        self.assertEqual(len(descs), 4)
+        joined = " | ".join(descs)
+        self.assertIn("trap=wp-login", joined)
+        self.assertIn("attempted_user='wp_admin_bot'", joined)
+        self.assertIn("trap=sql-backup", joined)
+        self.assertIn("trap=xmlrpc", joined)
+        self.assertNotIn("SecretBotPass123!", joined)
+
+    def test_honeypot_anti_flood_returns_429_after_quota(self):
+        for _ in range(8):
+            r = self.client.get("/pma/")
+            self.assertEqual(r.status_code, 200)
+        r9 = self.client.get("/pma/")
+        self.assertEqual(r9.status_code, 429)
+        self.assertEqual(
+            SecurityEvent.objects.filter(description__startswith="[HONEYPOT]").count(),
+            8,
+        )
+
+
+class Argon2AndAccountPiiEncryptionTests(BaseAuthTest):
+    """Verifikasi enkripsi phone/address User, backfill 0014, blind index admin, & Argon2id."""
+
+    def test_user_phone_and_address_encrypted_in_raw_sql(self):
+        from django.db import connection
+
+        user = self.make_user(
+            username="pii_user",
+            email="pii_user@example.com",
+            phone_number="+62812-3456-7890",
+            address="Jl. Merbabu No. 42, Sleman",
+        )
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT phone_number, address, phone_hash, phone_last4 FROM accounts_user WHERE id = %s",
+                [user.pk],
+            )
+            raw_phone, raw_addr, phone_hash, phone_last4 = cursor.fetchone()
+
+        self.assertTrue(raw_phone.startswith("enc:v1:"))
+        self.assertNotIn("0812", raw_phone)
+        self.assertNotIn("7890", raw_phone)
+        self.assertTrue(raw_addr.startswith("enc:v1:"))
+        self.assertNotIn("Merbabu", raw_addr)
+        self.assertEqual(len(phone_hash), 64)
+        self.assertEqual(phone_last4, "7890")
+
+        user.refresh_from_db()
+        self.assertEqual(user.phone_number, "+62812-3456-7890")
+        self.assertEqual(user.address, "Jl. Merbabu No. 42, Sleman")
+
+    def test_user_backfill_migration_idempotent_on_legacy_plaintext(self):
+        import importlib
+        from django.apps import apps
+        from django.db import connection
+
+        user = self.make_user(
+            username="legacy_pii_u",
+            email="legacy_pii_u@example.com",
+            phone_number="081200001234",
+            address="Jl. Lawu No. 9",
+        )
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "UPDATE accounts_user SET phone_number = %s, address = %s, phone_hash = '', phone_last4 = '' WHERE id = %s",
+                ["+6281355554444", "Jl. Lawu Lama No. 1", user.pk],
+            )
+
+        mod_user = importlib.import_module("accounts.migrations.0014_backfill_encrypted_user_pii")
+        mod_user.backfill_user_pii(apps, None)
+        mod_user.backfill_user_pii(apps, None)
+
+        user.refresh_from_db()
+        self.assertEqual(user.phone_number, "+6281355554444")
+        self.assertEqual(user.address, "Jl. Lawu Lama No. 1")
+        self.assertEqual(user.phone_last4, "4444")
+        self.assertEqual(len(user.phone_hash), 64)
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT phone_number, address FROM accounts_user WHERE id = %s",
+                [user.pk],
+            )
+            rp, ra = cursor.fetchone()
+        self.assertTrue(rp.startswith("enc:v1:"))
+        self.assertTrue(ra.startswith("enc:v1:"))
+
+    def test_legacy_pbkdf2_user_auto_rehashed_to_argon2_on_login(self):
+        from django.contrib.auth.hashers import make_password
+
+        legacy = User.objects.create(
+            username="legacy_pbkdf2",
+            email="legacy_pbkdf2@example.com",
+            password=make_password(GOOD_PASSWORD, hasher="pbkdf2_sha256"),
+        )
+        self.assertTrue(legacy.password.startswith("pbkdf2_sha256$"))
+
+        resp = self.client.post(
+            reverse("accounts:login"),
+            {"username": "legacy_pbkdf2", "password": GOOD_PASSWORD},
+        )
+        self.assertEqual(resp.status_code, 302)
+        legacy.refresh_from_db()
+        self.assertTrue(legacy.password.startswith("argon2$"))
+        self.assertTrue(legacy.check_password(GOOD_PASSWORD))
+
+    def test_admin_rentals_and_payments_search_by_phone_and_last4(self):
+        from datetime import date, timedelta
+        from django.contrib.admin.sites import AdminSite
+        from django.test import RequestFactory
+        from accounts.admin import UserAdmin
+        from accounts.roles import ROLE_ADMIN, ROLE_CUSTOMER, assign_role
+        from rentals.models import RentalOrder
+
+        admin = self.make_user(username="adm_pii", email="adm_pii@example.com", is_staff=True)
+        assign_role(admin, ROLE_ADMIN)
+        cust = self.make_user(username="cust_pii", email="cust_pii@example.com")
+        assign_role(cust, ROLE_CUSTOMER)
+        today = date.today()
+        order = RentalOrder.objects.create(
+            user=cust,
+            full_name="Dewi Lestari",
+            phone_number="085711223344",
+            id_card_number="3301999988887766",
+            pickup_plan_date=today + timedelta(days=1),
+            return_plan_date=today + timedelta(days=3),
+            status=RentalOrder.Status.MENUNGGU_PEMBAYARAN,
+            total_rental_fee=50000,
+            grand_total=50000,
+        )
+
+        self.client.force_login(admin)
+        for q in ("085711223344", "3344", "+6285711223344"):
+            res_r = self.client.get(reverse("accounts:admin_rentals"), {"q": q})
+            self.assertContains(res_r, order.order_code)
+            res_p = self.client.get(reverse("accounts:admin_payments"), {"q": q})
+            self.assertContains(res_p, order.order_code)
+
+        u = self.make_user(
+            username="find_admin_u",
+            email="find_admin_u@example.com",
+            phone_number="089988776655",
+        )
+        ua = UserAdmin(User, AdminSite())
+        req = RequestFactory().get("/admin/accounts/user/")
+        req.user = admin
+        qs, _ = ua.get_search_results(req, User.objects.all(), "089988776655")
+        self.assertIn(u, qs)
+
 
 
 

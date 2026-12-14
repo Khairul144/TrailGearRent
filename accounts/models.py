@@ -15,6 +15,9 @@ from django.contrib.auth.models import AbstractUser
 from django.db import models, transaction
 from django.utils import timezone
 
+from config.crypto import blind_index, extract_last4, normalize_phone
+from config.fields import EncryptedCharField, EncryptedTextField
+
 
 class User(AbstractUser):
     """Custom user model TrailGear.
@@ -27,18 +30,34 @@ class User(AbstractUser):
 
     # AbstractUser.email hanya blank=True, di sini dibuat unik.
     email = models.EmailField("email address", max_length=254, unique=True)
-    phone_number = models.CharField(
+    phone_number = EncryptedCharField(
         "nomor telepon",
-        max_length=20,
+        plaintext_max_length=20,
         blank=True,
         default="",
         help_text="Opsional. Contoh: 08123456789",
     )
-    address = models.TextField(
+    address = EncryptedTextField(
         "alamat",
         blank=True,
         default="",
         help_text="Alamat pengiriman/pengambilan. Opsional.",
+    )
+    phone_hash = models.CharField(
+        "hash nomor telepon",
+        max_length=64,
+        blank=True,
+        default="",
+        db_index=True,
+        editable=False,
+    )
+    phone_last4 = models.CharField(
+        "4 digit terakhir telepon",
+        max_length=4,
+        blank=True,
+        default="",
+        db_index=True,
+        editable=False,
     )
 
     # --- Account lockout (lapisan kedua setelah rate limiting) -------------
@@ -118,8 +137,13 @@ class User(AbstractUser):
         super().set_password(raw_password)
         self.password_changed_at = timezone.now()
 
+    def sync_pii_indexes(self):
+        """Sinkronkan blind index dan 4 digit terakhir untuk pencarian telepon."""
+        self.phone_hash = blind_index("phone", normalize_phone(self.phone_number))
+        self.phone_last4 = extract_last4(self.phone_number)
+
     def save(self, *args, **kwargs):
-        """Pastikan password_changed_at terisi untuk jalur yang melewati save().
+        """Pastikan password_changed_at & indeks PII tersinkron untuk jalur save().
 
         `User.objects.create_user()` / `create_superuser()` mengisi kolom
         password langsung (tanpa set_password), jadi timestamp distempel di
@@ -129,7 +153,13 @@ class User(AbstractUser):
         if self.password_changed_at is None and self.password:
             self.password_changed_at = timezone.now()
             if update_fields is not None:
-                kwargs["update_fields"] = set(update_fields) | {"password_changed_at"}
+                update_fields = set(update_fields) | {"password_changed_at"}
+        if update_fields is None or "phone_number" in update_fields:
+            self.sync_pii_indexes()
+            if update_fields is not None:
+                update_fields = set(update_fields) | {"phone_hash", "phone_last4"}
+        if update_fields is not None:
+            kwargs["update_fields"] = update_fields
         super().save(*args, **kwargs)
 
     @property

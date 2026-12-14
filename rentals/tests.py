@@ -1446,7 +1446,19 @@ class StaffOrderLookupTests(RentalTestBase):
             {"q": "3301234567890099", "format": "json"},
         )
         self.assertEqual(res.status_code, 200)
-        self.assertEqual(res.json()["order_code"], self.order.order_code)
+        data = res.json()
+        self.assertEqual(data["order_code"], self.order.order_code)
+        self.assertEqual(data["id_card_number"], "3301********0099")
+        self.assertNotIn("3301234567890099", res.content.decode("utf-8"))
+
+    def test_order_detail_masks_nik_while_active(self):
+        self.client.force_login(self.customer)
+        res = self.client.get(
+            reverse("rentals:order_detail", args=[self.order.order_code])
+        )
+        self.assertEqual(res.status_code, 200)
+        self.assertContains(res, "3301********0099")
+        self.assertNotContains(res, "3301234567890099")
 
     def test_lookup_not_found_returns_404_json(self):
         self.client.force_login(self.cashier)
@@ -1593,4 +1605,221 @@ class MakerCheckerSeparationTests(RentalTestBase):
                 status=SecurityEvent.STATUS_BLOCKED,
             ).exists()
         )
+
+
+class PiiEncryptionAndMaskingTests(RentalTestBase):
+    """Pengujian enkripsi AES-256-GCM, rotasi kunci, tamper detection, & auto-masking NIK."""
+
+    def test_rental_order_pii_stored_as_aes_gcm_ciphertext_in_sql(self):
+        from django.db import connection
+
+        order = self.make_order(user=self.customer)
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT phone_number, id_card_number, phone_hash, phone_last4, "
+                "id_card_hash, id_card_last4 FROM rentals_rental_order WHERE id = %s",
+                [order.pk],
+            )
+            raw_phone, raw_nik, p_hash, p_last4, n_hash, n_last4 = cursor.fetchone()
+
+        self.assertTrue(raw_phone.startswith("enc:v1:"))
+        self.assertTrue(raw_nik.startswith("enc:v1:"))
+        self.assertNotIn("081234567890", raw_phone)
+        self.assertNotIn("3301234567890001", raw_nik)
+        self.assertEqual(len(p_hash), 64)
+        self.assertEqual(len(n_hash), 64)
+        self.assertEqual(p_last4, "7890")
+        self.assertEqual(n_last4, "0001")
+
+        order.refresh_from_db()
+        self.assertEqual(order.id_card_number, "3301234567890001")
+        self.assertEqual(order.masked_id_card_number, "3301********0001")
+
+    def test_tamper_detection_and_key_rotation(self):
+        import base64
+        import os
+        from django.db import connection
+        from django.test import override_settings
+        from config.crypto import DecryptionError, decrypt_value, encrypt_value
+
+        k1 = "k1:" + base64.urlsafe_b64encode(os.urandom(32)).decode("ascii")
+        k2 = "k2:" + base64.urlsafe_b64encode(os.urandom(32)).decode("ascii")
+
+        with override_settings(FIELD_ENCRYPTION_KEYS=k1):
+            order = self.make_order(user=self.customer)
+            tok = encrypt_value("3301234567890001")
+            self.assertEqual(decrypt_value(tok), "3301234567890001")
+            self.assertEqual(encrypt_value(tok), tok)  # anti-double encryption
+            prefix, kid, payload = tok.split(":", 2)
+            tampered_char = "A" if payload[-1] != "A" else "B"
+            tampered = f"{prefix}:{kid}:{payload[:-1]}{tampered_char}"
+            with self.assertRaises(DecryptionError):
+                decrypt_value(tampered)
+
+        with override_settings(FIELD_ENCRYPTION_KEYS=f"{k2},{k1}"):
+            order.refresh_from_db()
+            self.assertEqual(order.id_card_number, "3301234567890001")
+
+            order2 = self.make_order(user=self.customer)
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT id_card_number FROM rentals_rental_order WHERE id = %s",
+                    [order2.pk],
+                )
+                raw_nik2 = cursor.fetchone()[0]
+            self.assertTrue(raw_nik2.startswith("enc:v1:k2:"))
+
+        with override_settings(FIELD_ENCRYPTION_KEYS=k2):
+            with self.assertRaises(DecryptionError):
+                RentalOrder.objects.get(pk=order.pk)
+
+    def test_fail_closed_validation_when_keys_missing_in_prod(self):
+        from config.crypto import load_field_hash_pepper, parse_field_encryption_keys
+
+        with self.assertRaises(RuntimeError):
+            parse_field_encryption_keys("", debug=False, secret_key="prod-secret")
+        with self.assertRaises(RuntimeError):
+            load_field_hash_pepper("", debug=False, secret_key="prod-secret")
+        with self.assertRaises(RuntimeError):
+            parse_field_encryption_keys("k1:shortkey", debug=False, secret_key="prod-secret")
+
+    def test_auto_masking_on_zero_fine_return(self):
+        from django.db import connection
+
+        order = self.make_order(user=self.customer)
+        order.pickup_plan_date = date.today() - timedelta(days=2)
+        order.return_plan_date = date.today()
+        order.save(update_fields=["pickup_plan_date", "return_plan_date"])
+        services.set_order_status(order, RentalOrder.Status.DIKONFIRMASI, actor=self.cashier)
+        services.set_order_status(order, RentalOrder.Status.DIAMBIL, actor=self.cashier)
+
+        item_conditions = {
+            item.pk: {"condition": "BAIK", "damage_fee": 0}
+            for item in order.items.all()
+        }
+        services.complete_return(
+            order,
+            self.cashier,
+            actual_return_date=date.today(),
+            item_conditions=item_conditions,
+        )
+        order.refresh_from_db()
+        self.assertEqual(order.id_card_number, "3301********0001")
+        self.assertEqual(order.id_card_hash, "")
+        self.assertEqual(order.id_card_last4, "0001")
+        self.assertIsNotNone(order.id_card_masked_at)
+
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT id_card_number FROM rentals_rental_order WHERE id = %s",
+                [order.pk],
+            )
+            raw_after = cursor.fetchone()[0]
+        self.assertTrue(raw_after.startswith("enc:v1:"))
+        self.assertNotIn("0001", raw_after)
+
+        self.client.force_login(self.cashier)
+        res_lookup = self.client.get(
+            reverse("rentals:staff_order_lookup"),
+            {"q": "3301234567890001", "format": "json"},
+        )
+        self.assertEqual(res_lookup.status_code, 404)
+        res_cust = self.client.get(
+            reverse("accounts:cashier_customers"), {"q": "0001"}
+        )
+        self.assertContains(res_cust, self.customer.username)
+
+    def test_auto_masking_waits_for_fine_settlement(self):
+        order = self.make_order(user=self.customer)
+        order.pickup_plan_date = date.today() - timedelta(days=5)
+        order.return_plan_date = date.today() - timedelta(days=2)
+        order.save(update_fields=["pickup_plan_date", "return_plan_date"])
+        services.set_order_status(order, RentalOrder.Status.DIKONFIRMASI, actor=self.cashier)
+        services.set_order_status(order, RentalOrder.Status.DIAMBIL, actor=self.cashier)
+
+        item_conditions = {
+            item.pk: {"condition": "BAIK", "damage_fee": 0}
+            for item in order.items.all()
+        }
+        services.complete_return(
+            order,
+            self.cashier,
+            actual_return_date=date.today(),
+            item_conditions=item_conditions,
+        )
+        order.refresh_from_db()
+        self.assertEqual(order.id_card_number, "3301234567890001")
+        self.assertEqual(len(order.id_card_hash), 64)
+        self.assertIsNone(order.id_card_masked_at)
+
+        services.settle_fine(order, self.cashier)
+        order.refresh_from_db()
+        self.assertEqual(order.id_card_number, "3301********0001")
+        self.assertEqual(order.id_card_hash, "")
+        self.assertIsNotNone(order.id_card_masked_at)
+
+    def test_auto_masking_on_cancel_paths(self):
+        order1 = self.make_order(user=self.customer)
+        services.cancel_order_by_customer(order1, self.customer)
+        order1.refresh_from_db()
+        self.assertEqual(order1.id_card_number, "3301********0001")
+        self.assertEqual(order1.id_card_hash, "")
+        self.assertIsNotNone(order1.id_card_masked_at)
+
+        order2 = self.make_order(user=self.customer)
+        services.set_order_status(order2, RentalOrder.Status.DIBATALKAN, actor=self.cashier)
+        order2.refresh_from_db()
+        self.assertEqual(order2.id_card_number, "3301********0001")
+        self.assertEqual(order2.id_card_hash, "")
+        self.assertIsNotNone(order2.id_card_masked_at)
+
+    def test_backfill_migrations_are_idempotent_and_encrypt_legacy_plaintext(self):
+        import importlib
+        from django.apps import apps
+        from django.contrib.admin.sites import AdminSite
+        from django.db import connection
+        from django.test import RequestFactory
+        from rentals.admin import RentalOrderAdmin
+
+        order = self.make_order(user=self.customer)
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "UPDATE rentals_rental_order SET phone_number = %s, id_card_number = %s, "
+                "phone_hash = '', phone_last4 = '', id_card_hash = '', id_card_last4 = '', "
+                "status = %s, fine_payment_status = %s WHERE id = %s",
+                [
+                    "+6281299998888",
+                    "3301555566667777",
+                    RentalOrder.Status.KEMBALI,
+                    RentalOrder.FinePaymentStatus.TIDAK_ADA_DENDA,
+                    order.pk,
+                ],
+            )
+
+        mod_order = importlib.import_module("rentals.migrations.0007_backfill_encrypted_order_pii")
+        mod_order.backfill_order_pii(apps, None)
+        mod_order.backfill_order_pii(apps, None)
+
+        order.refresh_from_db()
+        self.assertEqual(order.phone_number, "+6281299998888")
+        self.assertEqual(order.id_card_number, "3301********7777")
+        self.assertEqual(order.phone_last4, "8888")
+        self.assertEqual(order.id_card_last4, "7777")
+        self.assertEqual(order.id_card_hash, "")
+        self.assertIsNotNone(order.id_card_masked_at)
+
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT phone_number, id_card_number FROM rentals_rental_order WHERE id = %s",
+                [order.pk],
+            )
+            raw_p, raw_n = cursor.fetchone()
+        self.assertTrue(raw_p.startswith("enc:v1:"))
+        self.assertTrue(raw_n.startswith("enc:v1:"))
+
+        ra = RentalOrderAdmin(RentalOrder, AdminSite())
+        req = RequestFactory().get("/admin/rentals/rentalorder/")
+        req.user = self.cashier
+        qs, _ = ra.get_search_results(req, RentalOrder.objects.all(), "081299998888")
+        self.assertIn(order, qs)
 

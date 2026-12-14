@@ -47,7 +47,7 @@
         <div class="rt-meta-grid">
           <div><div class="k">Nama Penyewa</div><div class="v">{{ order.full_name }}</div></div>
           <div><div class="k">WhatsApp</div><div class="v">{{ order.phone_number }}</div></div>
-          <div><div class="k">Identitas (Jaminan)</div><div class="v">{{ order.get_id_card_type_display }} · {{ order.id_card_number }}</div></div>
+          <div><div class="k">Identitas (Jaminan)</div><div class="v">{{ order.get_id_card_type_display }} · {{ order.masked_id_card_number }}</div></div>
           <div><div class="k">Tanggal Ambil</div><div class="v">{{ order.pickup_plan_date|date:"D, d M Y" }}</div></div>
           <div><div class="k">Rencana Kembali</div><div class="v">{{ order.return_plan_date|date:"D, d M Y" }}</div></div>
           <div><div class="k">Jumlah Unit</div><div class="v">{{ order.total_units }} unit</div></div>
@@ -197,7 +197,7 @@
               <div class="rt-sign-role">Diterima Oleh (Penyewa + KTP Asli)</div>
               <div class="rt-sign-space"></div>
               <div class="rt-sign-name">( {{ order.full_name }} )</div>
-              <small>NIK: {{ order.id_card_number }}</small>
+              <small>NIK: {{ order.masked_id_card_number }}</small>
             </div>
           </div>
         </div>
@@ -205,7 +205,7 @@
       </div>
 
       <div class="rt-receipt-foot">
-        <strong>Syarat &amp; ketentuan:</strong> Penyewa wajib menyerahkan <strong>KTP asli fisik</strong> (NIK {{ order.id_card_number }})
+        <strong>Syarat &amp; ketentuan:</strong> Penyewa wajib menyerahkan <strong>KTP asli fisik</strong> (NIK {{ order.masked_id_card_number }})
         sebagai jaminan saat pengambilan alat di toko. KTP asli dikembalikan penuh setelah seluruh alat diterima kembali
         dalam keadaan lengkap dan baik. Keterlambatan pengembalian dikenakan biaya sewa tambahan per hari.
         Nomor nota <strong>{{ order.order_code }}</strong> adalah bukti pemesanan resmi TrailGear Rent.

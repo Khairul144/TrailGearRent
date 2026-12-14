@@ -19,6 +19,15 @@ from django.db.models import Q
 from django.urls import reverse
 from django.utils import timezone
 
+from config.crypto import (
+    blind_index,
+    extract_last4,
+    mask_nik,
+    normalize_nik,
+    normalize_phone,
+)
+from config.fields import EncryptedCharField
+
 from .validators import payment_proof_upload_path
 
 
@@ -227,8 +236,29 @@ class RentalOrder(models.Model):
         verbose_name="Penyewa",
     )
     full_name = models.CharField(max_length=150, verbose_name="Nama Lengkap")
-    phone_number = models.CharField(max_length=30, verbose_name="No. Telepon / WhatsApp")
-    id_card_number = models.CharField(max_length=50, verbose_name="Nomor Identitas")
+    phone_number = EncryptedCharField(
+        plaintext_max_length=30,
+        verbose_name="No. Telepon / WhatsApp",
+    )
+    id_card_number = EncryptedCharField(
+        plaintext_max_length=50,
+        verbose_name="Nomor Identitas",
+    )
+    phone_hash = models.CharField(
+        max_length=64, blank=True, default="", db_index=True, editable=False
+    )
+    phone_last4 = models.CharField(
+        max_length=4, blank=True, default="", db_index=True, editable=False
+    )
+    id_card_hash = models.CharField(
+        max_length=64, blank=True, default="", db_index=True, editable=False
+    )
+    id_card_last4 = models.CharField(
+        max_length=4, blank=True, default="", db_index=True, editable=False
+    )
+    id_card_masked_at = models.DateTimeField(
+        null=True, blank=True, editable=False, verbose_name="Waktu Redaksi NIK"
+    )
     id_card_type = models.CharField(
         max_length=10,
         choices=IdCardType.choices,
@@ -334,7 +364,62 @@ class RentalOrder(models.Model):
                     break
                 code = generate_order_code()
             self.order_code = code
+
+        update_fields = kwargs.get("update_fields")
+        if update_fields is None:
+            self.sync_pii_indexes()
+        else:
+            fields_set = set(update_fields)
+            if "phone_number" in fields_set:
+                self.phone_hash = blind_index("phone", normalize_phone(self.phone_number))
+                self.phone_last4 = extract_last4(self.phone_number)
+                fields_set.update({"phone_hash", "phone_last4"})
+            if "id_card_number" in fields_set:
+                self.id_card_last4 = extract_last4(self.id_card_number)
+                norm_nik = normalize_nik(self.id_card_number)
+                self.id_card_hash = blind_index("nik", norm_nik) if norm_nik else ""
+                fields_set.update({"id_card_last4", "id_card_hash"})
+            kwargs["update_fields"] = fields_set
+
         super().save(*args, **kwargs)
+
+    # ---- PII masking & blind index helpers -----------------------------
+    @property
+    def masked_id_card_number(self) -> str:
+        """Versi tersamar NIK KTP untuk tampilan daftar, nota cetak, dan lookup."""
+        return mask_nik(self.id_card_number)
+
+    @property
+    def is_id_card_redacted(self) -> bool:
+        return bool(self.id_card_masked_at) or ("*" in (self.id_card_number or ""))
+
+    @property
+    def should_redact_id_card(self) -> bool:
+        """True bila pesanan sudah selesai/batal tanpa denda tertunggak."""
+        if self.status == self.Status.DIBATALKAN:
+            return True
+        return self.status == self.Status.KEMBALI and self.fine_payment_status in {
+            self.FinePaymentStatus.TIDAK_ADA_DENDA,
+            self.FinePaymentStatus.LUNAS,
+        }
+
+    def sync_pii_indexes(self):
+        """Sinkronkan blind index dan last4 untuk telepon serta NIK terenkripsi."""
+        self.phone_hash = blind_index("phone", normalize_phone(self.phone_number))
+        self.phone_last4 = extract_last4(self.phone_number)
+        self.id_card_last4 = extract_last4(self.id_card_number)
+        norm_nik = normalize_nik(self.id_card_number)
+        self.id_card_hash = blind_index("nik", norm_nik) if norm_nik else ""
+
+    def apply_id_card_redaction(self) -> bool:
+        """Timpa NIK penuh menjadi tersamar secara permanen bila syarat terpenuhi."""
+        if not self.should_redact_id_card or self.is_id_card_redacted:
+            return False
+        self.id_card_last4 = extract_last4(self.id_card_number)
+        self.id_card_number = mask_nik(self.id_card_number)
+        self.id_card_hash = ""
+        self.id_card_masked_at = timezone.now()
+        return True
 
     # ---- Status helpers ------------------------------------------------
     @property

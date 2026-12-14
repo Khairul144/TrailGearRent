@@ -7,6 +7,8 @@ Administrator memakai is_staff / is_superuser / groups / permissions.
 from django.contrib import admin
 from django.contrib.auth.admin import UserAdmin as BaseUserAdmin
 
+from config.crypto import build_phone_lookup_q
+
 from .models import SecurityEvent, User
 from .roles import ROLE_ADMIN, has_role
 
@@ -48,8 +50,17 @@ class UserAdmin(BaseUserAdmin):
         "date_joined",
     )
     list_filter = ("is_staff", "is_superuser", "is_active", "groups")
-    search_fields = ("username", "email", "first_name", "last_name", "phone_number")
+    search_fields = ("username", "email", "first_name", "last_name", "phone_last4")
     ordering = ("-date_joined",)
+
+    def get_search_results(self, request, queryset, search_term):
+        qs, may_have_duplicates = super().get_search_results(request, queryset, search_term)
+        term = (search_term or "").strip()
+        if term:
+            extra = queryset.filter(build_phone_lookup_q(term))
+            qs = (qs | extra).distinct()
+            may_have_duplicates = True
+        return qs, may_have_duplicates
 
     fieldsets = BaseUserAdmin.fieldsets + (
         ("Data TrailGear", {"fields": ("phone_number", "address")}),

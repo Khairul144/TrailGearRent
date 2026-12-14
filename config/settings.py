@@ -41,6 +41,33 @@ if not SECRET_KEY:
 # SECURITY WARNING: don't run with debug turned on in production!
 DEBUG = env_bool("DJANGO_DEBUG", True)
 
+# Enkripsi PII level aplikasi (AES-256-GCM + HMAC-SHA256 blind index).
+FIELD_ENCRYPTION_KEYS = os.environ.get("FIELD_ENCRYPTION_KEYS", "").strip()
+FIELD_HASH_PEPPER = os.environ.get("FIELD_HASH_PEPPER", "").strip()
+
+if not FIELD_ENCRYPTION_KEYS and DEBUG:
+    import base64 as _b64
+    import hashlib as _hashlib
+
+    _dev_key = _b64.urlsafe_b64encode(
+        _hashlib.sha256(f"trailgear:dev-enc:{SECRET_KEY}".encode("utf-8")).digest()
+    ).decode("ascii")
+    FIELD_ENCRYPTION_KEYS = f"kdev:{_dev_key}"
+
+if not FIELD_HASH_PEPPER and DEBUG:
+    import hashlib as _hashlib
+
+    FIELD_HASH_PEPPER = _hashlib.sha256(
+        f"trailgear:dev-pepper:{SECRET_KEY}".encode("utf-8")
+    ).hexdigest()
+
+from config.crypto import load_field_hash_pepper, parse_field_encryption_keys  # noqa: E402
+
+parse_field_encryption_keys(
+    FIELD_ENCRYPTION_KEYS, debug=DEBUG, secret_key=SECRET_KEY
+)
+load_field_hash_pepper(FIELD_HASH_PEPPER, debug=DEBUG, secret_key=SECRET_KEY)
+
 ALLOWED_HOSTS = [
     h.strip()
     for h in os.environ.get("DJANGO_ALLOWED_HOSTS", "127.0.0.1,localhost").split(",")
@@ -159,7 +186,7 @@ LOGOUT_REDIRECT_URL = "/login/"
 #   min 8, max 128, wajib huruf kecil + huruf besar + angka + simbol,
 #   password umum ditolak, password mirip identitas user ditolak.
 #
-# Hashing tetap 100% Django (PBKDF2-SHA256 default, bergaram).
+# Hashing tetap 100% Django (Argon2id utama + PBKDF2-SHA256 fallback, bergaram).
 
 AUTH_PASSWORD_VALIDATORS = [
     {
@@ -186,11 +213,11 @@ AUTH_PASSWORD_VALIDATORS = [
     {'NAME': 'accounts.validators.SymbolValidator'},
 ]
 
-# Password hashers: biarkan default Django. Jangan diganti MD5/SHA manual.
+# Password hashers: Argon2id utama, PBKDF2 tetap aktif untuk kompatibilitas & rehash otomatis.
 PASSWORD_HASHERS = [
+    "django.contrib.auth.hashers.Argon2PasswordHasher",
     "django.contrib.auth.hashers.PBKDF2PasswordHasher",
     "django.contrib.auth.hashers.PBKDF2SHA1PasswordHasher",
-    "django.contrib.auth.hashers.Argon2PasswordHasher",
     "django.contrib.auth.hashers.BCryptSHA256PasswordHasher",
     "django.contrib.auth.hashers.ScryptPasswordHasher",
 ]

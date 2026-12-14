@@ -18,6 +18,8 @@ from django.views.decorators.cache import never_cache
 from django.views.decorators.debug import sensitive_variables
 from django.views.decorators.http import require_http_methods
 
+from config.crypto import build_nik_lookup_q, build_phone_lookup_q
+
 from . import ratelimit
 from .forms import LoginForm, PasswordChangeForm, ProfileForm, RegistrationForm
 from .models import SecurityEvent
@@ -1104,7 +1106,7 @@ def admin_rentals(request):
         orders = orders.filter(
             Q(order_code__icontains=query)
             | Q(full_name__icontains=query)
-            | Q(phone_number__icontains=query)
+            | build_phone_lookup_q(query)
         )
 
     paginator = Paginator(orders.order_by("-created_at"), ADMIN_PAGE_SIZE)
@@ -1169,7 +1171,7 @@ def admin_payments(request):
         qs = qs.filter(
             Q(order_code__icontains=query)
             | Q(full_name__icontains=query)
-            | Q(phone_number__icontains=query)
+            | build_phone_lookup_q(query)
         )
     if proof_filter == "yes":
         qs = qs.exclude(payment_proof="").exclude(payment_proof__isnull=True)
@@ -1787,10 +1789,10 @@ def cashier_customers(request):
             | Q(first_name__icontains=query)
             | Q(last_name__icontains=query)
             | Q(email__icontains=query)
-            | Q(phone_number__icontains=query)
+            | build_phone_lookup_q(query)
             | Q(rental_orders__full_name__icontains=query)
-            | Q(rental_orders__id_card_number__icontains=query)
-            | Q(rental_orders__phone_number__icontains=query)
+            | build_nik_lookup_q(query, prefix="rental_orders__")
+            | build_phone_lookup_q(query, prefix="rental_orders__")
             | Q(rental_orders__order_code__icontains=query)
         ).distinct()
 
@@ -1815,7 +1817,7 @@ def cashier_customers(request):
             {
                 "user": customer,
                 "latest": latest,
-                "nik": latest.id_card_number if latest else "—",
+                "nik": latest.masked_id_card_number if latest else "—",
                 "phone": (latest.phone_number if latest else "")
                 or getattr(customer, "phone_number", "")
                 or "—",
