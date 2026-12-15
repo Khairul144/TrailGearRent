@@ -164,3 +164,203 @@ class SiteInfoAndFooterPagesTests(TestCase):
         self.assertEqual(resp.status_code, 200)
         self.assertContains(resp, "Lupa password? Hubungi admin via WhatsApp")
         self.assertContains(resp, "reset%20password")
+
+
+class P1CatalogAdminAndSafeImageTests(TestCase):
+    """Regresi P1 AUD-H08: hardening ProductAdmin, InventoryLogAdmin, model clean, & tag <img>."""
+
+    def setUp(self):
+        from django.contrib.auth import get_user_model
+        from accounts.roles import ROLE_ADMIN, assign_role
+
+        User = get_user_model()
+        self.category = Category.objects.create(name="Tenda Uji", slug="tenda-uji", order=1)
+        self.product = Product.objects.create(
+            category=self.category,
+            name="Tenda Aman 2P",
+            slug="tenda-aman-2p",
+            price_per_day=30000,
+            total_stock=4,
+            available_stock=4,
+            image_filename="tenda_test.jpg",
+        )
+        self.admin = User.objects.create_user(
+            username="adm_cat_p1",
+            email="adm_cat_p1@example.com",
+            password="Kuat!Sekali2026",
+            is_staff=True,
+        )
+        assign_role(self.admin, ROLE_ADMIN)
+        self.su = User.objects.create_superuser(
+            username="su_cat_p1",
+            email="su_cat_p1@example.com",
+            password="Kuat!Sekali2026",
+        )
+
+    def test_aud_h08_product_admin_blocks_svg_upload_css_injection_and_stock_edit(self):
+        import shutil
+        import tempfile
+        from django.core.exceptions import ValidationError
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        from django.test import override_settings
+
+        self.client.force_login(self.admin)
+
+        tmpdir = tempfile.mkdtemp(prefix="tg_p1_media_")
+        try:
+            with override_settings(MEDIA_ROOT=tmpdir):
+                svg_file = SimpleUploadedFile(
+                    "bad.svg",
+                    b"<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>",
+                    content_type="image/svg+xml",
+                )
+                res_svg = self.client.post(
+                    "/admin/catalog/product/add/",
+                    {
+                        "category": self.category.pk,
+                        "name": "Produk SVG",
+                        "slug": "produk-svg",
+                        "price_per_day": 25000,
+                        "price_type": "FLAT",
+                        "total_stock": 2,
+                        "available_stock": 2,
+                        "condition": "SANGAT_BAIK",
+                        "image": svg_file,
+                        "is_active": "on",
+                    },
+                )
+                self.assertEqual(res_svg.status_code, 200)
+                self.assertFalse(Product.objects.filter(name="Produk SVG").exists())
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+
+        res_css = self.client.post(
+            "/admin/catalog/product/add/",
+            {
+                "category": self.category.pk,
+                "name": "Produk CSS",
+                "slug": "produk-css",
+                "price_per_day": 25000,
+                "price_type": "FLAT",
+                "total_stock": 2,
+                "available_stock": 2,
+                "condition": "SANGAT_BAIK",
+                "image_filename": "x.jpg');border:1px solid red;/*",
+                "is_active": "on",
+            },
+        )
+        self.assertEqual(res_css.status_code, 200)
+        self.assertFalse(Product.objects.filter(name="Produk CSS").exists())
+
+        # Model.full_clean() sendiri juga wajib menolak payload CSS pada image_filename
+        bad_prod = Product(
+            category=self.category,
+            name="Model Bad CSS",
+            slug="model-bad-css",
+            price_per_day=10000,
+            total_stock=1,
+            available_stock=1,
+            image_filename="x.jpg');border:1px solid red;/*",
+        )
+        with self.assertRaises(ValidationError):
+            bad_prod.full_clean()
+
+        # Tambah produk valid via ProductAdmin tetap menyimpan stok awal + InventoryLog(RESTOCK)
+        res_add = self.client.post(
+            "/admin/catalog/product/add/",
+            {
+                "category": self.category.pk,
+                "name": "Kompor Valid Admin",
+                "slug": "kompor-valid-admin",
+                "price_per_day": 15000,
+                "price_type": "FLAT",
+                "total_stock": 3,
+                "available_stock": 3,
+                "condition": "SANGAT_BAIK",
+                "image_filename": "kompor.jpg",
+                "is_active": "on",
+            },
+        )
+        self.assertEqual(res_add.status_code, 302)
+        created_prod = Product.objects.get(slug="kompor-valid-admin")
+        self.assertEqual(created_prod.total_stock, 3)
+        self.assertEqual(created_prod.available_stock, 3)
+        self.assertTrue(
+            InventoryLog.objects.filter(
+                product=created_prod,
+                action=InventoryLog.Action.RESTOCK,
+                stock_after=3,
+            ).exists()
+        )
+
+        # Edit lewat ProductAdmin tidak boleh mengubah stok eksisting
+        res_edit = self.client.post(
+            f"/admin/catalog/product/{self.product.pk}/change/",
+            {
+                "category": self.category.pk,
+                "name": "Tenda Aman 2P Updated",
+                "slug": self.product.slug,
+                "price_per_day": 35000,
+                "price_type": "FLAT",
+                "total_stock": 99,
+                "available_stock": 99,
+                "condition": "SANGAT_BAIK",
+                "image_filename": "tenda_test.jpg",
+                "is_active": "on",
+            },
+        )
+        self.assertEqual(res_edit.status_code, 302)
+        self.product.refresh_from_db()
+        self.assertEqual(self.product.name, "Tenda Aman 2P Updated")
+        self.assertEqual(self.product.total_stock, 4)
+        self.assertEqual(self.product.available_stock, 4)
+
+    def test_aud_h08_inventory_log_admin_is_strictly_readonly_even_for_superuser(self):
+        from django.contrib.admin.sites import AdminSite
+        from django.test import RequestFactory
+        from catalog.admin import InventoryLogAdmin
+
+        log = InventoryLog.objects.create(
+            product=self.product,
+            changed_by=self.admin,
+            action=InventoryLog.Action.RESTOCK,
+            quantity_change=4,
+            stock_before=0,
+            stock_after=4,
+            notes="Stok awal",
+        )
+        ila = InventoryLogAdmin(InventoryLog, AdminSite())
+        req_su = RequestFactory().post("/admin/catalog/inventorylog/")
+        req_su.user = self.su
+        self.assertFalse(ila.has_add_permission(req_su))
+        self.assertFalse(ila.has_change_permission(req_su, log))
+        self.assertFalse(ila.has_delete_permission(req_su, log))
+
+        self.client.force_login(self.admin)
+        self.assertEqual(
+            self.client.get(f"/admin/catalog/inventorylog/{log.pk}/delete/").status_code,
+            403,
+        )
+
+    def test_aud_h08_product_templates_render_img_tags_without_inline_background_image(self):
+        from datetime import date, timedelta
+        from rentals.models import Cart
+        from rentals import services as rental_services
+
+        cart = Cart.objects.create(user=self.admin)
+        rental_services.add_item_to_cart(
+            cart, self.product, start_date=date.today() + timedelta(days=1), duration_days=1, quantity=1
+        )
+        self.client.force_login(self.admin)
+
+        for url in (
+            reverse("catalog:product_list"),
+            reverse("catalog:product_detail", args=[self.product.slug]),
+            reverse("rentals:cart_detail"),
+            reverse("accounts:admin_products"),
+        ):
+            resp = self.client.get(url)
+            self.assertEqual(resp.status_code, 200)
+            html = resp.content.decode("utf-8")
+            self.assertNotIn("background-image:url(", html, f"Masih ada background-image di {url}")
+            self.assertIn(f'src="{self.product.get_image_url()}"', html, f"Tag <img> hilang di {url}")

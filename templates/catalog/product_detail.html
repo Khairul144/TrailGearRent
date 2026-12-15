@@ -47,7 +47,7 @@
 
       <div class="detail-grid">
         <div class="detail-gallery">
-          <div class="detail-image" style="background-image:url('{{ product.get_image_url }}')" role="img" aria-label="{{ product.name }}"></div>
+          <img class="detail-image" src="{{ product.get_image_url }}" alt="{{ product.name }}">
         </div>
 
         <div class="detail-info">

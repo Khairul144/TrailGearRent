@@ -749,8 +749,8 @@ input { font-family: inherit; }
 .product-image {
   width: 100%;
   aspect-ratio: 1 / 1;
-  background-size: cover;
-  background-position: center;
+  object-fit: cover;
+  display: block;
   background-color: var(--neutral-100);
 }
 .product-info {

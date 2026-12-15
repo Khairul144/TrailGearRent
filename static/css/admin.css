@@ -100,7 +100,9 @@
   width: 40px;
   height: 40px;
   border-radius: 8px;
-  background: var(--neutral-100) center/cover no-repeat;
+  background: var(--neutral-100);
+  object-fit: cover;
+  display: block;
   border: 1px solid var(--border);
   flex: 0 0 auto;
 }

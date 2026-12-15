@@ -2112,3 +2112,35 @@ class P1CheckoutAndConcurrencyTests(RentalTestBase):
         finally:
             shutil.rmtree(tmpdir, ignore_errors=True)
 
+    def test_aud_h08_rental_order_admin_blocks_status_tampering_add_and_delete(self):
+        order = self.make_order(user=self.admin_user)
+        self.client.force_login(self.admin_user)
+
+        self.assertEqual(self.client.get("/admin/rentals/rentalorder/add/").status_code, 403)
+        self.assertEqual(
+            self.client.get(f"/admin/rentals/rentalorder/{order.pk}/delete/").status_code,
+            403,
+        )
+
+        res = self.client.post(
+            f"/admin/rentals/rentalorder/{order.pk}/change/",
+            {
+                "full_name": order.full_name,
+                "phone_number": order.phone_number,
+                "status": RentalOrder.Status.KEMBALI,
+                "grand_total": 0,
+                "notes": "Updated note only",
+                "return_notes": "",
+                "items-TOTAL_FORMS": "1",
+                "items-INITIAL_FORMS": "1",
+                "items-MIN_NUM_FORMS": "0",
+                "items-MAX_NUM_FORMS": "0",
+                "items-0-id": str(order.items.first().pk),
+                "items-0-order": str(order.pk),
+            },
+        )
+        self.assertIn(res.status_code, (200, 302))
+        order.refresh_from_db()
+        self.assertEqual(order.status, RentalOrder.Status.MENUNGGU_PEMBAYARAN)
+        self.assertEqual(order.grand_total, 25000 * 2 * 2)
+
