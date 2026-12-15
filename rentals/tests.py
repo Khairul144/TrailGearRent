@@ -2172,6 +2172,89 @@ class P1CheckoutAndConcurrencyTests(RentalTestBase):
         self.assertEqual(order.status, RentalOrder.Status.MENUNGGU_PEMBAYARAN)
         self.assertEqual(order.grand_total, 25000 * 2 * 2)
 
+    def test_low_04_upload_payment_proof_deletes_orphan_new_file_when_db_update_fails(self):
+        import os
+        import shutil
+        import tempfile
+        from unittest.mock import patch
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        from django.db import DatabaseError
+        from django.test import override_settings
+
+        png_bytes = (
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+            b"\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc\xf8\xff\xff?"
+            b"\x00\x05\xfe\x02\xfeA\x89\x19\x88\x00\x00\x00\x00IEND\xaeB`\x82"
+        )
+        tmpdir = tempfile.mkdtemp(prefix="tg_low04_proof_")
+        try:
+            with override_settings(MEDIA_ROOT=tmpdir):
+                order = self.make_order(user=self.customer)
+                self.client.force_login(self.customer)
+                upload_url = reverse("rentals:upload_payment_proof", args=[order.order_code])
+
+                r1 = self.client.post(
+                    upload_url,
+                    {
+                        "payment_method": RentalOrder.PaymentMethod.TRANSFER_BCA,
+                        "payment_proof": SimpleUploadedFile("p1.png", png_bytes, content_type="image/png"),
+                    },
+                )
+                self.assertEqual(r1.status_code, 302)
+                order.refresh_from_db()
+                old_name = order.payment_proof.name
+                old_path = order.payment_proof.path
+                self.assertTrue(os.path.isfile(old_path))
+
+                # 1) SQL UPDATE gagal SETELAH FileField.pre_save menulis file baru -> file baru dihapus, lama tetap utuh
+                with patch.object(
+                    RentalOrder, "_do_update", side_effect=DatabaseError("simulated DB update crash")
+                ):
+                    with self.assertRaises(DatabaseError):
+                        self.client.post(
+                            upload_url,
+                            {
+                                "payment_method": RentalOrder.PaymentMethod.QRIS,
+                                "payment_proof": SimpleUploadedFile("p2.png", png_bytes, content_type="image/png"),
+                            },
+                        )
+
+                self.assertTrue(os.path.isfile(old_path))
+                proof_files = [
+                    os.path.join(root, f)
+                    for root, _, files in os.walk(tmpdir)
+                    for f in files
+                ]
+                self.assertEqual(len(proof_files), 1)
+                self.assertEqual(os.path.normpath(proof_files[0]), os.path.normpath(old_path))
+
+                # 2) storage.save gagal sebelum menulis (_committed=False) -> bukti lama tetap utuh
+                with patch.object(
+                    order.payment_proof.storage, "save", side_effect=OSError("disk full")
+                ):
+                    with self.assertRaises(OSError):
+                        self.client.post(
+                            upload_url,
+                            {
+                                "payment_method": RentalOrder.PaymentMethod.QRIS,
+                                "payment_proof": SimpleUploadedFile("p3.png", png_bytes, content_type="image/png"),
+                            },
+                        )
+                self.assertTrue(os.path.isfile(old_path))
+
+                # 3) Ganti metode saja tanpa file baru (current_name == old_name) + log_event crash -> bukti lama tetap utuh
+                with patch("rentals.views.log_event", side_effect=RuntimeError("log crash")):
+                    with self.assertRaises(RuntimeError):
+                        self.client.post(
+                            upload_url,
+                            {"payment_method": RentalOrder.PaymentMethod.TRANSFER_BNI},
+                        )
+                self.assertTrue(os.path.isfile(old_path))
+                order.refresh_from_db()
+                self.assertEqual(order.payment_proof.name, old_name)
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+
 
 class P1ErrorAndFrontendRegressionTests(TestCase):
     """Regresi Task 8 (AUD-M01, FUNC-01, FUNC-02)."""

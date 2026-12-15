@@ -423,18 +423,17 @@ def upload_payment_proof(request, order_code):
 
             order = form.save(commit=False)
             order.payment_proof_uploaded_at = timezone.now()
-            order.save(
-                update_fields=[
-                    "payment_method",
-                    "payment_proof",
-                    "payment_proof_uploaded_at",
-                    "updated_at",
-                ]
-            )
-            new_name = order.payment_proof.name if order.payment_proof else ""
-            storage = order.payment_proof.storage if order.payment_proof else None
-
             try:
+                order.save(
+                    update_fields=[
+                        "payment_method",
+                        "payment_proof",
+                        "payment_proof_uploaded_at",
+                        "updated_at",
+                    ]
+                )
+                new_name = order.payment_proof.name if order.payment_proof else ""
+                storage = order.payment_proof.storage if order.payment_proof else None
                 log_event(
                     request,
                     SecurityEvent.PAYMENT_PROOF_UPLOADED,
@@ -446,8 +445,16 @@ def upload_payment_proof(request, order_code):
                     ),
                 )
             except Exception:
-                if storage and new_name and new_name != old_name:
-                    _safe_delete_storage(storage, new_name)
+                current_proof = order.payment_proof
+                current_name = current_proof.name if current_proof else ""
+                current_storage = current_proof.storage if current_proof else None
+                if (
+                    current_storage
+                    and getattr(current_proof, "_committed", False)
+                    and current_name
+                    and current_name != old_name
+                ):
+                    _safe_delete_storage(current_storage, current_name)
                 raise
 
             # Hapus berkas lama HANYA setelah transaksi commit (mencegah kehilangan bukti saat rollback).
