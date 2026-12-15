@@ -315,13 +315,6 @@ if (hamburger) {
   });
 }
 
-// ---------- Navigasi Login (Fallback Handlers) ----------
-document.querySelectorAll(".login-link").forEach(btn => {
-  btn.addEventListener("click", () => {
-    window.location.href = "login.html";
-  });
-});
-
 // ---------- Fade-in on scroll (pengganti wow.js) ----------
 const io = new IntersectionObserver(entries => {
   entries.forEach(en => {

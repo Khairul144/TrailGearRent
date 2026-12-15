@@ -768,7 +768,8 @@ class PaymentProofTests(RentalTestBase):
         old_path = self.order.payment_proof.path
         self.assertTrue(os.path.isfile(old_path))
 
-        self.do_upload(name="second.png", content=PNG_BYTES)
+        with self.captureOnCommitCallbacks(execute=True):
+            self.do_upload(name="second.png", content=PNG_BYTES)
         self.order.refresh_from_db()
         self.assertTrue(self.order.payment_proof.name.endswith(".png"))
         self.assertFalse(os.path.isfile(old_path))
@@ -2143,4 +2144,39 @@ class P1CheckoutAndConcurrencyTests(RentalTestBase):
         order.refresh_from_db()
         self.assertEqual(order.status, RentalOrder.Status.MENUNGGU_PEMBAYARAN)
         self.assertEqual(order.grand_total, 25000 * 2 * 2)
+
+
+class P1ErrorAndFrontendRegressionTests(TestCase):
+    """Regresi Task 8 (AUD-M01, FUNC-01, FUNC-02)."""
+
+    def test_aud_m01_disallowed_host_returns_400_not_500(self):
+        from django.test import RequestFactory, override_settings
+        from rentals.context_processors import cart_summary
+
+        req = RequestFactory().get("/")
+        self.assertEqual(cart_summary(req), {"cart_items_count": 0})
+
+        with override_settings(DEBUG=False, ALLOWED_HOSTS=["127.0.0.1"]):
+            resp = self.client.get("/", HTTP_HOST="evil.example.com")
+            self.assertEqual(resp.status_code, 400)
+
+    def test_func_01_main_js_does_not_hijack_login_link_to_relative_html(self):
+        from pathlib import Path
+        from django.conf import settings
+
+        content = (Path(settings.BASE_DIR) / "static/assets/js/main.js").read_text(
+            encoding="utf-8"
+        )
+        self.assertNotIn("login.html", content)
+        self.assertNotIn(".login-link", content)
+
+    def test_func_02_date_pickers_do_not_use_utc_to_iso_string(self):
+        from pathlib import Path
+        from django.conf import settings
+
+        for rel in ("static/assets/js/catalog.js", "static/assets/js/rentals.js"):
+            content = (Path(settings.BASE_DIR) / rel).read_text(encoding="utf-8")
+            self.assertNotIn("toISOString(", content, f"Masih ada toISOString di {rel}")
+            self.assertIn("getFullYear", content, f"Belum memakai format lokal di {rel}")
+
 
