@@ -1,8 +1,10 @@
 """Helper kriptografi level aplikasi untuk data PII TrailGear Rent.
 
 Menyediakan:
-- Enkripsi AEAD AES-256-GCM berversi (``enc:v1:<kid>:<base64(nonce + ct)>``)
-  dengan dukungan rotasi banyak kunci lewat ``FIELD_ENCRYPTION_KEYS``.
+- Enkripsi AEAD AES-256-GCM berversi (``enc:v2:<kid>:<base64(nonce + ct)>``)
+  dengan AAD terikat pada konteks model/kolom serta kompatibilitas baca
+  ``enc:v1:`` (AAD global lama) untuk backup/data sebelum migrasi, plus
+  dukungan rotasi banyak kunci lewat ``FIELD_ENCRYPTION_KEYS``.
 - Blind index deterministik HMAC-SHA256 (``blind_index``) memakai
   ``FIELD_HASH_PEPPER`` terpisah untuk pencarian exact tanpa dekripsi massal.
 - Normalisasi nomor telepon & NIK serta masking permanen NIK KTP.
@@ -20,9 +22,17 @@ from functools import lru_cache
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-ENC_PREFIX = "enc:v1:"
-AAD = b"trailgear:pii:v1"
+ENC_V1_PREFIX = "enc:v1:"
+ENC_V2_PREFIX = "enc:v2:"
+ENC_PREFIX = ENC_V2_PREFIX
+LEGACY_V1_AAD = b"trailgear:pii:v1"
+AAD = LEGACY_V1_AAD
 NONCE_BYTES = 12
+
+
+def _build_v2_aad(context: str, kid: str) -> bytes:
+    clean_ctx = (context or "generic").strip() or "generic"
+    return f"trailgear:pii:v2:{clean_ctx}:{kid}".encode("utf-8")
 
 
 class DecryptionError(ValueError):
@@ -141,31 +151,12 @@ def get_hash_pepper_bytes() -> bytes:
 
 
 def is_encrypted(value: str | None) -> bool:
-    return isinstance(value, str) and value.startswith(ENC_PREFIX)
+    return isinstance(value, str) and (
+        value.startswith(ENC_V2_PREFIX) or value.startswith(ENC_V1_PREFIX)
+    )
 
 
-def encrypt_value(plaintext: str | None) -> str | None:
-    """Enkripsi string non-kosong dengan AES-256-GCM; idempoten bila sudah enc:v1:."""
-    if plaintext is None or plaintext == "":
-        return plaintext
-    if is_encrypted(plaintext):
-        return plaintext
-
-    primary_kid, keyring = get_encryption_keyring()
-    nonce = os.urandom(NONCE_BYTES)
-    ciphertext = keyring[primary_kid].encrypt(nonce, plaintext.encode("utf-8"), AAD)
-    encoded = base64.urlsafe_b64encode(nonce + ciphertext).decode("ascii")
-    return f"{ENC_PREFIX}{primary_kid}:{encoded}"
-
-
-def decrypt_value(token: str | None) -> str | None:
-    """Dekripsi token enc:v1:; nilai plaintext lama diteruskan apa adanya (migrasi)."""
-    if token is None or token == "":
-        return token
-    if not is_encrypted(token):
-        return token
-
-    rest = token[len(ENC_PREFIX) :]
+def _parse_token_payload(rest: str) -> tuple[str, bytes, bytes]:
     if ":" not in rest:
         raise DecryptionError("Format token terenkripsi tidak valid.")
     kid, payload_b64 = rest.split(":", 1)
@@ -179,7 +170,49 @@ def decrypt_value(token: str | None) -> str | None:
     if len(raw) < NONCE_BYTES + 16:
         raise DecryptionError("Panjang payload ciphertext tidak memenuhi standar AEAD.")
 
-    nonce, ciphertext = raw[:NONCE_BYTES], raw[NONCE_BYTES:]
+    return kid, raw[:NONCE_BYTES], raw[NONCE_BYTES:]
+
+
+def encrypt_value(plaintext: str | None, *, context: str = "generic") -> str | None:
+    """Enkripsi string non-kosong dengan AES-256-GCM enc:v2 dan AAD per-konteks."""
+    if plaintext is None or plaintext == "":
+        return plaintext
+
+    primary_kid, keyring = get_encryption_keyring()
+    nonce = os.urandom(NONCE_BYTES)
+    aad = _build_v2_aad(context, primary_kid)
+    ciphertext = keyring[primary_kid].encrypt(nonce, str(plaintext).encode("utf-8"), aad)
+    encoded = base64.urlsafe_b64encode(nonce + ciphertext).decode("ascii")
+    return f"{ENC_V2_PREFIX}{primary_kid}:{encoded}"
+
+
+def decrypt_value(token: str | None, *, context: str = "generic") -> str | None:
+    """Dekripsi token enc:v2: (AAD terikat konteks) atau enc:v1: (legacy read-only)."""
+    if token is None or token == "":
+        return token
+
+    if token.startswith(ENC_V2_PREFIX):
+        kid, nonce, ciphertext = _parse_token_payload(token[len(ENC_V2_PREFIX) :])
+        _, keyring = get_encryption_keyring()
+        cipher = keyring.get(kid)
+        if cipher is None:
+            raise DecryptionError(
+                "Gagal mendekripsi data PII: key ID tidak ditemukan di keyring."
+            )
+        try:
+            plaintext_bytes = cipher.decrypt(
+                nonce, ciphertext, _build_v2_aad(context, kid)
+            )
+            return plaintext_bytes.decode("utf-8")
+        except (InvalidTag, UnicodeDecodeError) as exc:
+            raise DecryptionError(
+                "Gagal mendekripsi data PII: kunci, konteks kolom, atau ciphertext tidak cocok."
+            ) from exc
+
+    if not token.startswith(ENC_V1_PREFIX):
+        return token
+
+    kid, nonce, ciphertext = _parse_token_payload(token[len(ENC_V1_PREFIX) :])
     _, keyring = get_encryption_keyring()
 
     candidates: list[AESGCM] = []
@@ -191,7 +224,7 @@ def decrypt_value(token: str | None) -> str | None:
 
     for cipher in candidates:
         try:
-            plaintext_bytes = cipher.decrypt(nonce, ciphertext, AAD)
+            plaintext_bytes = cipher.decrypt(nonce, ciphertext, LEGACY_V1_AAD)
             return plaintext_bytes.decode("utf-8")
         except (InvalidTag, UnicodeDecodeError):
             continue

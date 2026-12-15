@@ -56,7 +56,7 @@ Selain di halaman Web **`https://trailgearrent.web.id/dashboard/admin/security/`
 ```powershell
 & "D:\Apps\PostgreSQL18\bin\psql.exe" -h 127.0.0.1 -U postgres -d TrailGear_auth
 ```
-*(Masukkan password `postgres`: `irulrks2b`.)*
+*(Masukkan password `postgres` lokal Anda — jangan pernah menulis password asli di dokumen/repo.)*
 
 > **Navigasi singkat di dalam prompt `TrailGear_auth=#`:**
 > - `\dt` : daftar semua tabel

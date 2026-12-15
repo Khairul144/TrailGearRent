@@ -1622,8 +1622,8 @@ class PiiEncryptionAndMaskingTests(RentalTestBase):
             )
             raw_phone, raw_nik, p_hash, p_last4, n_hash, n_last4 = cursor.fetchone()
 
-        self.assertTrue(raw_phone.startswith("enc:v1:"))
-        self.assertTrue(raw_nik.startswith("enc:v1:"))
+        self.assertTrue(raw_phone.startswith("enc:v2:"))
+        self.assertTrue(raw_nik.startswith("enc:v2:"))
         self.assertNotIn("081234567890", raw_phone)
         self.assertNotIn("3301234567890001", raw_nik)
         self.assertEqual(len(p_hash), 64)
@@ -1647,14 +1647,28 @@ class PiiEncryptionAndMaskingTests(RentalTestBase):
 
         with override_settings(FIELD_ENCRYPTION_KEYS=k1):
             order = self.make_order(user=self.customer)
-            tok = encrypt_value("3301234567890001")
-            self.assertEqual(decrypt_value(tok), "3301234567890001")
-            self.assertEqual(encrypt_value(tok), tok)  # anti-double encryption
-            prefix, kid, payload = tok.split(":", 2)
-            tampered_char = "A" if payload[-1] != "A" else "B"
-            tampered = f"{prefix}:{kid}:{payload[:-1]}{tampered_char}"
+            ctx = "rentals.rentalorder.id_card_number"
+            tok = encrypt_value("3301234567890001", context=ctx)
+            self.assertTrue(tok.startswith("enc:v2:k1:"))
+            self.assertEqual(decrypt_value(tok, context=ctx), "3301234567890001")
+
+            # Tidak ada bypass is_encrypted(): token enc:v2 tetap dienkripsi sebagai teks biasa
+            re_tok = encrypt_value(tok, context="accounts.user.address")
+            self.assertNotEqual(re_tok, tok)
+            self.assertEqual(decrypt_value(re_tok, context="accounts.user.address"), tok)
+
+            # Konteks AAD berbeda wajib gagal
             with self.assertRaises(DecryptionError):
-                decrypt_value(tampered)
+                decrypt_value(tok, context="accounts.user.address")
+
+            prefix, ver_kid_payload = tok.split(":", 1)
+            ver, kid, payload = ver_kid_payload.split(":", 2)
+            tampered_char = "A" if payload[-1] != "A" else "B"
+            tampered = f"{prefix}:{ver}:{kid}:{payload[:-1]}{tampered_char}"
+            with self.assertRaises(DecryptionError):
+                decrypt_value(tampered, context=ctx)
+            with self.assertRaises(DecryptionError):
+                decrypt_value(f"{prefix}:{ver}:k999:{payload}", context=ctx)
 
         with override_settings(FIELD_ENCRYPTION_KEYS=f"{k2},{k1}"):
             order.refresh_from_db()
@@ -1667,7 +1681,7 @@ class PiiEncryptionAndMaskingTests(RentalTestBase):
                     [order2.pk],
                 )
                 raw_nik2 = cursor.fetchone()[0]
-            self.assertTrue(raw_nik2.startswith("enc:v1:k2:"))
+            self.assertTrue(raw_nik2.startswith("enc:v2:k2:"))
 
         with override_settings(FIELD_ENCRYPTION_KEYS=k2):
             with self.assertRaises(DecryptionError):
@@ -1715,7 +1729,7 @@ class PiiEncryptionAndMaskingTests(RentalTestBase):
                 [order.pk],
             )
             raw_after = cursor.fetchone()[0]
-        self.assertTrue(raw_after.startswith("enc:v1:"))
+        self.assertTrue(raw_after.startswith("enc:v2:"))
         self.assertNotIn("0001", raw_after)
 
         self.client.force_login(self.cashier)
@@ -1814,12 +1828,152 @@ class PiiEncryptionAndMaskingTests(RentalTestBase):
                 [order.pk],
             )
             raw_p, raw_n = cursor.fetchone()
-        self.assertTrue(raw_p.startswith("enc:v1:"))
-        self.assertTrue(raw_n.startswith("enc:v1:"))
+        self.assertTrue(raw_p.startswith("enc:v2:"))
+        self.assertTrue(raw_n.startswith("enc:v2:"))
 
         ra = RentalOrderAdmin(RentalOrder, AdminSite())
         req = RequestFactory().get("/admin/rentals/rentalorder/")
         req.user = self.cashier
         qs, _ = ra.get_search_results(req, RentalOrder.objects.all(), "081299998888")
         self.assertIn(order, qs)
+
+
+class P0PiiCryptoRegressionTests(RentalTestBase):
+    """Regresi P0 AUD-H01: blokir decryption oracle T9-R1, transplantasi AAD, & migrasi v1->v2."""
+
+    def test_decryption_oracle_t9_r1_blocked_for_v2_and_v1_ciphertexts(self):
+        import base64
+        import os
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        from django.conf import settings as dj_settings
+        from django.db import connection
+        from config.crypto import LEGACY_V1_AAD, parse_field_encryption_keys
+
+        victim_order = self.make_order(user=self.customer)
+        with connection.cursor() as cur:
+            cur.execute(
+                "SELECT id_card_number FROM rentals_rental_order WHERE id = %s",
+                [victim_order.pk],
+            )
+            raw_v2 = cur.fetchone()[0]
+        self.assertTrue(raw_v2.startswith("enc:v2:"))
+
+        entries = parse_field_encryption_keys(
+            dj_settings.FIELD_ENCRYPTION_KEYS,
+            debug=dj_settings.DEBUG,
+            secret_key=dj_settings.SECRET_KEY,
+        )
+        kid, key_bytes = entries[0]
+        nonce = os.urandom(12)
+        ct = AESGCM(key_bytes).encrypt(nonce, b"3301234567890001", LEGACY_V1_AAD)
+        raw_v1 = f"enc:v1:{kid}:" + base64.urlsafe_b64encode(nonce + ct).decode("ascii")
+
+        attacker = User.objects.create_user(
+            username="oracle_att", email="oracle_att@example.com", password="Rahasia#123"
+        )
+        assign_role(attacker, ROLE_CUSTOMER)
+        self.client.force_login(attacker)
+
+        for probe in (raw_v2, raw_v1):
+            self.client.post(
+                reverse("accounts:settings"),
+                {
+                    "form_type": "profile",
+                    "first_name": "Oracle",
+                    "last_name": "Probe",
+                    "email": attacker.email,
+                    "phone_number": "081234000111",
+                    "address": probe,
+                },
+            )
+            page = self.client.get(reverse("accounts:settings"))
+            html = page.content.decode("utf-8")
+            self.assertNotIn("3301234567890001", html)
+            self.assertIn(probe, html)
+            with connection.cursor() as cur:
+                cur.execute(
+                    "SELECT address FROM accounts_user WHERE id = %s",
+                    [attacker.pk],
+                )
+                stored = cur.fetchone()[0]
+            self.assertTrue(stored.startswith("enc:v2:"))
+            self.assertNotEqual(stored, probe)
+
+    def test_cross_field_ciphertext_transplant_rejected(self):
+        from django.db import connection
+        from config.crypto import DecryptionError
+
+        order = self.make_order(user=self.customer)
+        with connection.cursor() as cur:
+            cur.execute(
+                "SELECT id_card_number, phone_number FROM rentals_rental_order WHERE id = %s",
+                [order.pk],
+            )
+            raw_nik, raw_phone = cur.fetchone()
+
+            cur.execute(
+                "UPDATE accounts_user SET address = %s WHERE id = %s",
+                [raw_nik, self.customer.pk],
+            )
+        with self.assertRaises(DecryptionError):
+            User.objects.get(pk=self.customer.pk)
+
+        # Transplantasi antar kolom dalam model yang sama juga ditolak
+        with connection.cursor() as cur:
+            cur.execute(
+                "UPDATE rentals_rental_order SET id_card_number = %s WHERE id = %s",
+                [raw_phone, order.pk],
+            )
+        with self.assertRaises(DecryptionError):
+            RentalOrder.objects.get(pk=order.pk)
+
+    def test_order_v1_backward_compat_and_migration_0008_idempotent(self):
+        import base64
+        import importlib
+        import os
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        from django.apps import apps
+        from django.conf import settings as dj_settings
+        from django.db import connection
+        from config.crypto import LEGACY_V1_AAD, parse_field_encryption_keys
+
+        order = self.make_order(user=self.customer)
+        entries = parse_field_encryption_keys(
+            dj_settings.FIELD_ENCRYPTION_KEYS,
+            debug=dj_settings.DEBUG,
+            secret_key=dj_settings.SECRET_KEY,
+        )
+        kid, key_bytes = entries[0]
+        cipher = AESGCM(key_bytes)
+
+        def make_v1(text):
+            nonce = os.urandom(12)
+            ct = cipher.encrypt(nonce, text.encode("utf-8"), LEGACY_V1_AAD)
+            return f"enc:v1:{kid}:" + base64.urlsafe_b64encode(nonce + ct).decode("ascii")
+
+        with connection.cursor() as cur:
+            cur.execute(
+                "UPDATE rentals_rental_order SET phone_number = %s, id_card_number = %s WHERE id = %s",
+                [make_v1("081900001111"), make_v1("3301888877776666"), order.pk],
+            )
+
+        order.refresh_from_db()
+        self.assertEqual(order.phone_number, "081900001111")
+        self.assertEqual(order.id_card_number, "3301888877776666")
+
+        mod_0008 = importlib.import_module("rentals.migrations.0008_reencrypt_order_pii_v2")
+        mod_0008.reencrypt_order_pii_v2(apps, None)
+        mod_0008.reencrypt_order_pii_v2(apps, None)
+
+        order.refresh_from_db()
+        self.assertEqual(order.phone_number, "081900001111")
+        self.assertEqual(order.id_card_number, "3301888877776666")
+        with connection.cursor() as cur:
+            cur.execute(
+                "SELECT phone_number, id_card_number FROM rentals_rental_order WHERE id = %s",
+                [order.pk],
+            )
+            rp, rn = cur.fetchone()
+        self.assertTrue(rp.startswith("enc:v2:"))
+        self.assertTrue(rn.startswith("enc:v2:"))
 

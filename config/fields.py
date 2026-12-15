@@ -2,37 +2,34 @@
 
 from django import forms
 from django.core import validators
-from django.core.exceptions import ValidationError
 from django.db import models
 
-from config.crypto import DecryptionError, decrypt_value, encrypt_value, is_encrypted
+from config.crypto import decrypt_value, encrypt_value
 
 
 class EncryptedTextField(models.TextField):
     """TextField yang otomatis mengenkripsi data non-kosong saat ditulis ke DB."""
 
+    def _crypto_context(self) -> str:
+        if getattr(self, "model", None) is not None and self.name:
+            return f"{self.model._meta.label_lower}.{self.name}"
+        return f"unbound.{self.name or 'field'}"
+
     def from_db_value(self, value, expression, connection):
         if value is None or value == "":
             return value
-        return decrypt_value(value)
+        return decrypt_value(value, context=self._crypto_context())
 
     def to_python(self, value):
         if value is None or value == "":
             return value
-        if isinstance(value, str) and is_encrypted(value):
-            try:
-                return decrypt_value(value)
-            except DecryptionError as exc:
-                raise ValidationError(
-                    "Format data terenkripsi tidak valid.", code="invalid_encrypted_value"
-                ) from exc
         return super().to_python(value)
 
     def get_prep_value(self, value):
         value = super().get_prep_value(value)
         if value is None or value == "":
             return value
-        return encrypt_value(str(value))
+        return encrypt_value(str(value), context=self._crypto_context())
 
 
 class EncryptedCharField(EncryptedTextField):

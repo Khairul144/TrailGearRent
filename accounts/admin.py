@@ -26,16 +26,49 @@ class UserAdmin(BaseUserAdmin):
         return self._is_trailgear_admin(request) or super().has_module_permission(request)
 
     def has_view_permission(self, request, obj=None):
+        if obj is not None and obj.is_superuser and not request.user.is_superuser:
+            return False
         return self._is_trailgear_admin(request) or super().has_view_permission(request, obj)
 
     def has_add_permission(self, request):
         return self._is_trailgear_admin(request) or super().has_add_permission(request)
 
     def has_change_permission(self, request, obj=None):
+        if obj is not None and obj.is_superuser and not request.user.is_superuser:
+            return False
         return self._is_trailgear_admin(request) or super().has_change_permission(request, obj)
 
     def has_delete_permission(self, request, obj=None):
-        return self._is_trailgear_admin(request) or super().has_delete_permission(request, obj)
+        if not (request.user and request.user.is_authenticated and request.user.is_superuser):
+            return False
+        if obj is not None and obj.pk == request.user.pk:
+            return False
+        return True
+
+    def get_actions(self, request):
+        actions = super().get_actions(request)
+        if not (request.user and request.user.is_superuser):
+            actions.pop("delete_selected", None)
+        return actions
+
+    def get_readonly_fields(self, request, obj=None):
+        ro = list(super().get_readonly_fields(request, obj))
+        if not (request.user and request.user.is_superuser):
+            for fld in ("is_superuser", "is_staff", "groups", "user_permissions"):
+                if fld not in ro:
+                    ro.append(fld)
+        return tuple(ro)
+
+    def save_model(self, request, obj, form, change):
+        if not (request.user and request.user.is_superuser):
+            if change and obj.pk:
+                orig = User.objects.only("is_superuser", "is_staff").get(pk=obj.pk)
+                obj.is_superuser = orig.is_superuser
+                obj.is_staff = orig.is_staff
+            else:
+                obj.is_superuser = False
+                obj.is_staff = False
+        super().save_model(request, obj, form, change)
 
     list_display = (
         "username",
@@ -104,4 +137,4 @@ class SecurityEventAdmin(admin.ModelAdmin):
         return False
 
     def has_delete_permission(self, request, obj=None):
-        return request.user.is_superuser
+        return False

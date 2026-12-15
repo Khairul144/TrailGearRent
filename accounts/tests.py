@@ -2118,10 +2118,10 @@ class Argon2AndAccountPiiEncryptionTests(BaseAuthTest):
             )
             raw_phone, raw_addr, phone_hash, phone_last4 = cursor.fetchone()
 
-        self.assertTrue(raw_phone.startswith("enc:v1:"))
+        self.assertTrue(raw_phone.startswith("enc:v2:"))
         self.assertNotIn("0812", raw_phone)
         self.assertNotIn("7890", raw_phone)
-        self.assertTrue(raw_addr.startswith("enc:v1:"))
+        self.assertTrue(raw_addr.startswith("enc:v2:"))
         self.assertNotIn("Merbabu", raw_addr)
         self.assertEqual(len(phone_hash), 64)
         self.assertEqual(phone_last4, "7890")
@@ -2162,8 +2162,8 @@ class Argon2AndAccountPiiEncryptionTests(BaseAuthTest):
                 [user.pk],
             )
             rp, ra = cursor.fetchone()
-        self.assertTrue(rp.startswith("enc:v1:"))
-        self.assertTrue(ra.startswith("enc:v1:"))
+        self.assertTrue(rp.startswith("enc:v2:"))
+        self.assertTrue(ra.startswith("enc:v2:"))
 
     def test_legacy_pbkdf2_user_auto_rehashed_to_argon2_on_login(self):
         from django.contrib.auth.hashers import make_password
@@ -2226,6 +2226,250 @@ class Argon2AndAccountPiiEncryptionTests(BaseAuthTest):
         req.user = admin
         qs, _ = ua.get_search_results(req, User.objects.all(), "089988776655")
         self.assertIn(u, qs)
+
+
+class P0SecurityHardeningTests(BaseAuthTest):
+    """Regresi negatif P0 untuk AUD-C01, AUD-C02, dan AUD-H01 (migrasi 0015)."""
+
+    def setUp(self):
+        super().setUp()
+        from accounts.roles import ROLE_ADMIN, ROLE_CASHIER, ROLE_CUSTOMER, assign_role
+
+        self.superuser = User.objects.create_superuser(
+            username="root_su",
+            email="root_su@example.com",
+            password=GOOD_PASSWORD,
+            failed_login_attempts=4,
+        )
+        self.superuser2 = User.objects.create_superuser(
+            username="root_su2",
+            email="root_su2@example.com",
+            password=GOOD_PASSWORD,
+        )
+        self.admin = self.make_user(username="adm_p0", is_staff=True)
+        assign_role(self.admin, ROLE_ADMIN)
+        self.cashier = self.make_user(username="kasir_p0")
+        assign_role(self.cashier, ROLE_CASHIER)
+        self.customer = self.make_user(username="cust_p0")
+        assign_role(self.customer, ROLE_CUSTOMER)
+
+    def test_aud_c01_non_superuser_admin_cannot_manage_toggle_or_unlock_superuser(self):
+        from accounts.roles import primary_role
+
+        self.client.force_login(self.admin)
+        manage_url = reverse("accounts:admin_user_manage", args=[self.superuser.pk])
+        toggle_url = reverse("accounts:admin_user_toggle", args=[self.superuser.pk])
+        unlock_url = reverse("accounts:admin_reset_ratelimit")
+
+        r_get = self.client.get(manage_url)
+        r_rst = self.client.post(
+            manage_url,
+            {
+                "action": "reset_password",
+                "new_password": "Hacked!Password999",
+                "new_password_confirmation": "Hacked!Password999",
+            },
+        )
+        r_role = self.client.post(
+            manage_url,
+            {
+                "action": "profile_role",
+                "email": "pwned@example.com",
+                "role": "Customer",
+                "is_active": "0",
+            },
+        )
+        r_unl = self.client.post(manage_url, {"action": "unlock"})
+        r_tog = self.client.post(toggle_url)
+        r_rl_unl = self.client.post(unlock_url, {"unlock_user_id": str(self.superuser.pk)})
+
+        for resp in (r_get, r_rst, r_role, r_unl, r_tog, r_rl_unl):
+            self.assertEqual(resp.status_code, 403)
+
+        self.superuser.refresh_from_db()
+        self.assertTrue(self.superuser.check_password(GOOD_PASSWORD))
+        self.assertTrue(self.superuser.is_superuser)
+        self.assertTrue(self.superuser.is_active)
+        self.assertEqual(self.superuser.email, "root_su@example.com")
+        self.assertEqual(self.superuser.failed_login_attempts, 4)
+        self.assertEqual(
+            SecurityEvent.objects.filter(
+                user=self.admin,
+                event_type=SecurityEvent.ACCESS_DENIED,
+                status=SecurityEvent.STATUS_BLOCKED,
+                description__contains=f"target_superuser={self.superuser.pk}",
+            ).count(),
+            6,
+        )
+
+        # Self-reset password di admin_user_manage ditolak (harus pakai halaman profil)
+        self_manage = reverse("accounts:admin_user_manage", args=[self.admin.pk])
+        self.client.post(
+            self_manage,
+            {
+                "action": "reset_password",
+                "new_password": "SelfReset!Bypass99",
+                "new_password_confirmation": "SelfReset!Bypass99",
+            },
+        )
+        self.admin.refresh_from_db()
+        self.assertTrue(self.admin.check_password(GOOD_PASSWORD))
+
+        # UI users & staff menyembunyikan tombol Kelola/Nonaktifkan untuk superuser
+        res_users = self.client.get(reverse("accounts:admin_users"))
+        self.assertContains(res_users, "Terlindung (Superuser)")
+        self.assertNotContains(res_users, manage_url)
+        self.assertNotContains(res_users, toggle_url)
+
+        # Superuser tetap dapat mengelola superuser lain & Admin tetap dapat mengelola Customer
+        self.assertEqual(
+            self.client.get(reverse("accounts:admin_user_manage", args=[self.customer.pk])).status_code,
+            200,
+        )
+        self.client.force_login(self.superuser2)
+        self.assertEqual(self.client.get(manage_url).status_code, 200)
+        self.assertEqual(primary_role(self.customer), "Customer")
+
+    def test_aud_c02_django_admin_escalation_delete_and_audit_delete_blocked(self):
+        from django.contrib.admin.sites import AdminSite
+        from django.contrib.auth.models import Group
+        from django.test import RequestFactory
+        from accounts.admin import SecurityEventAdmin, UserAdmin
+        from accounts.roles import ADMIN_ALLOWED_PERMISSIONS, ROLE_ADMIN, ensure_roles
+
+        ensure_roles()
+        self.client.force_login(self.admin)
+
+        # Self-escalation lewat POST /admin/accounts/user/<own_id>/change/ gagal
+        own_change = f"/admin/accounts/user/{self.admin.pk}/change/"
+        res_self = self.client.post(
+            own_change,
+            {
+                "username": self.admin.username,
+                "email": self.admin.email,
+                "first_name": "Updated",
+                "last_name": "Admin",
+                "is_active": "on",
+                "is_superuser": "on",
+                "is_staff": "on",
+                "date_joined_0": self.admin.date_joined.strftime("%Y-%m-%d"),
+                "date_joined_1": self.admin.date_joined.strftime("%H:%M:%S"),
+            },
+        )
+        self.assertIn(res_self.status_code, (200, 302))
+        self.admin.refresh_from_db()
+        self.assertFalse(self.admin.is_superuser)
+
+        # Server-side guard langsung pada save_model & get_readonly_fields
+        ua = UserAdmin(User, AdminSite())
+        req_adm = RequestFactory().post("/admin/accounts/user/")
+        req_adm.user = self.admin
+        ro = ua.get_readonly_fields(req_adm, self.customer)
+        for priv_field in ("is_superuser", "is_staff", "groups", "user_permissions"):
+            self.assertIn(priv_field, ro)
+
+        tampered = User.objects.get(pk=self.customer.pk)
+        tampered.is_superuser = True
+        tampered.is_staff = True
+        ua.save_model(req_adm, tampered, None, True)
+        self.customer.refresh_from_db()
+        self.assertFalse(self.customer.is_superuser)
+        self.assertFalse(self.customer.is_staff)
+
+        # Akses change / password / delete terhadap superuser dan delete customer ditolak (403)
+        for url in (
+            f"/admin/accounts/user/{self.superuser.pk}/change/",
+            f"/admin/accounts/user/{self.superuser.pk}/password/",
+            f"/admin/accounts/user/{self.superuser.pk}/delete/",
+            f"/admin/accounts/user/{self.customer.pk}/delete/",
+        ):
+            self.assertEqual(self.client.get(url).status_code, 403, f"Harus 403: GET {url}")
+            self.assertEqual(self.client.post(url, {}).status_code, 403, f"Harus 403: POST {url}")
+
+        self.assertNotIn("delete_selected", ua.get_actions(req_adm))
+
+        # SecurityEventAdmin selalu menolak delete bahkan untuk Superuser
+        sa = SecurityEventAdmin(SecurityEvent, AdminSite())
+        req_su = RequestFactory().post("/admin/accounts/securityevent/")
+        req_su.user = self.superuser
+        self.assertFalse(sa.has_delete_permission(req_su))
+        self.assertFalse(sa.has_add_permission(req_su))
+        self.assertFalse(sa.has_change_permission(req_su))
+
+        # Group Admin hanya memegang whitelist least-privilege
+        admin_group = Group.objects.get(name=ROLE_ADMIN)
+        actual_pairs = set(
+            admin_group.permissions.values_list("content_type__app_label", "codename")
+        )
+        self.assertEqual(actual_pairs, set(ADMIN_ALLOWED_PERMISSIONS))
+
+    def test_aud_h01_user_migration_0015_reencrypts_v1_to_v2_and_prunes_admin_perms(self):
+        import base64
+        import importlib
+        import os
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        from django.apps import apps
+        from django.contrib.auth.models import Group, Permission
+        from django.db import connection
+        from django.conf import settings as dj_settings
+        from config.crypto import LEGACY_V1_AAD, parse_field_encryption_keys
+        from accounts.roles import ADMIN_ALLOWED_PERMISSIONS, ROLE_ADMIN, ensure_roles
+
+        ensure_roles()
+        admin_group = Group.objects.get(name=ROLE_ADMIN)
+        dangerous = Permission.objects.filter(
+            codename__in=["delete_securityevent", "change_permission", "delete_user"]
+        )
+        admin_group.permissions.add(*dangerous)
+
+        entries = parse_field_encryption_keys(
+            dj_settings.FIELD_ENCRYPTION_KEYS,
+            debug=dj_settings.DEBUG,
+            secret_key=dj_settings.SECRET_KEY,
+        )
+        kid, key_bytes = entries[0]
+        cipher = AESGCM(key_bytes)
+
+        def make_v1(text):
+            nonce = os.urandom(12)
+            ct = cipher.encrypt(nonce, text.encode("utf-8"), LEGACY_V1_AAD)
+            return f"enc:v1:{kid}:" + base64.urlsafe_b64encode(nonce + ct).decode("ascii")
+
+        v1_phone = make_v1("+6281277776666")
+        v1_addr = make_v1("Jl. Merapi Lama No. 7")
+        with connection.cursor() as cur:
+            cur.execute(
+                "UPDATE accounts_user SET phone_number = %s, address = %s WHERE id = %s",
+                [v1_phone, v1_addr, self.customer.pk],
+            )
+
+        # Kompatibilitas baca v1 tetap berjalan
+        self.customer.refresh_from_db()
+        self.assertEqual(self.customer.phone_number, "+6281277776666")
+        self.assertEqual(self.customer.address, "Jl. Merapi Lama No. 7")
+
+        mod_0015 = importlib.import_module("accounts.migrations.0015_reencrypt_user_pii_v2_and_sync_roles")
+        mod_0015.reencrypt_user_pii_and_sync_roles(apps, None)
+        mod_0015.reencrypt_user_pii_and_sync_roles(apps, None)
+
+        self.customer.refresh_from_db()
+        self.assertEqual(self.customer.phone_number, "+6281277776666")
+        self.assertEqual(self.customer.address, "Jl. Merapi Lama No. 7")
+
+        with connection.cursor() as cur:
+            cur.execute(
+                "SELECT phone_number, address FROM accounts_user WHERE id = %s",
+                [self.customer.pk],
+            )
+            rp, ra = cur.fetchone()
+        self.assertTrue(rp.startswith("enc:v2:"))
+        self.assertTrue(ra.startswith("enc:v2:"))
+
+        admin_group.refresh_from_db()
+        actual_pairs = set(
+            admin_group.permissions.values_list("content_type__app_label", "codename")
+        )
+        self.assertEqual(actual_pairs, set(ADMIN_ALLOWED_PERMISSIONS))
 
 
 

@@ -34,7 +34,7 @@ Modul IX menggunakan contoh sintaks **MySQL** (`backup_db` & `data_karyawan`), s
 
 1. **Buka 1 Jendela Windows PowerShell** (tidak wajib *Run as Administrator* karena folder `D:\TrailGear_Backups\modul9` berada di drive data `D:\`).
 2. **Gunakan Akun Superuser `postgres` Saat Backup & Restore:**
-   - Pada Modul X, role aplikasi `tg_user` sudah di-hardening menjadi `NOSUPERUSER NOCREATEDB` dan bukan pemilik `accounts_securityevent`. Oleh karena itu, proses *backup* & *restore* penuh wajib memakai akun DBA **`postgres`** (password lokal: `irulrks2b`), sedangkan aplikasi Django tetap memakai `tg_user`.
+   - Pada Modul X, role aplikasi `tg_user` sudah di-hardening menjadi `NOSUPERUSER NOCREATEDB` dan bukan pemilik `accounts_securityevent`. Oleh karena itu, proses *backup* & *restore* penuh wajib memakai akun DBA **`postgres`** (dengan password lokal yang Anda simpan secara aman), sedangkan aplikasi Django tetap memakai `tg_user`.
 3. **Jangan Gunakan Redirect `>` pada `pg_dump` di PowerShell 5.1:**
    - Operator `>` di PowerShell 5.1 menulis encoding UTF-16/UTF-8 BOM yang dapat membuat `psql -f` gagal membaca baris pertama. Semua perintah pada panduan ini memakai flag resmi **`-f "<path>"`** agar output tetap UTF-8 murni tanpa BOM.
 4. **Simpan File Backup di Luar Repositori Git:**
@@ -51,8 +51,8 @@ $OpenSSL   = "C:\Program Files\OpenSSL-Win64\bin\openssl.exe"
 $BackupDir = "D:\TrailGear_Backups\modul9"
 $WorkDir   = "D:\TrailGear_Backups\modul9_restore_tmp"
 
-# Set password postgres lokal untuk sesi PowerShell ini (akan dihapus di akhir praktikum)
-$env:PGPASSWORD = "irulrks2b"
+# Set password postgres lokal untuk sesi PowerShell ini (jangan hardcode di script, hapus di akhir sesi)
+$env:PGPASSWORD = Read-Host -Prompt "Password postgres lokal" -AsSecureString | ForEach-Object { [Runtime.InteropServices.Marshal]::PtrToStringAuto([Runtime.InteropServices.Marshal]::SecureStringToBSTR($_)) }
 ```
 
 ---
@@ -187,7 +187,7 @@ $HashFile = Join-Path $BackupDir "trailgear_backup_$Stamp.sha256.txt"
 Compress-Archive -Path $SqlFile, $GlobalFile -DestinationPath $ZipFile -CompressionLevel Optimal -Force
 
 # 2. Enkripsi arsip ZIP menggunakan OpenSSL AES-256-CBC + PBKDF2 (100.000 iterasi) + salt
-$env:BACKUP_PASS = "TgBackup#Modul9!2026"
+$env:BACKUP_PASS = "<PASSPHRASE_BACKUP_KUAT>"
 & $OpenSSL enc -aes-256-cbc -pbkdf2 -iter 100000 -salt -in $ZipFile -out $EncFile -pass env:BACKUP_PASS
 
 # 3. Enkripsi juga arsip custom binary (.dump) agar tidak ada salinan DB plaintext tersisa

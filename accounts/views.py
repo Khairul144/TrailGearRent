@@ -568,6 +568,31 @@ def admin_user_add(request):
     )
 
 
+def _deny_superuser_target(request, target, action_label):
+    """Tolak admin non-superuser memanipulasi akun Superuser (AUD-C01)."""
+    if target is not None and target.is_superuser and not request.user.is_superuser:
+        log_event(
+            request,
+            SecurityEvent.ACCESS_DENIED,
+            SecurityEvent.STATUS_BLOCKED,
+            user=request.user,
+            description=(
+                f"action={action_label} target_superuser={target.pk} "
+                f"method={request.method}"
+            ),
+        )
+        return render(
+            request,
+            "accounts/403.html",
+            {
+                "required_roles": ("Superuser",),
+                "current_role": primary_role(request.user) or "—",
+            },
+            status=403,
+        )
+    return None
+
+
 @role_required(ROLE_ADMIN)
 def admin_user_manage(request, user_id):
     """Kelola akun user/staff (profil, ganti role, buka lockout, reset password)."""
@@ -578,6 +603,9 @@ def admin_user_manage(request, user_id):
 
     ensure_roles()
     target = get_object_or_404(User, pk=user_id)
+    denied = _deny_superuser_target(request, target, "admin_user_manage")
+    if denied is not None:
+        return denied
     current_role = primary_role(target) or ROLE_CUSTOMER
     profile_form = ProfileForm(instance=target)
 
@@ -617,6 +645,12 @@ def admin_user_manage(request, user_id):
             return redirect("accounts:admin_user_manage", user_id=target.pk)
 
         if action == "reset_password":
+            if target.pk == request.user.pk:
+                messages.error(
+                    request,
+                    "Untuk mengganti password akun sendiri, gunakan halaman Pengaturan Profil agar password lama diverifikasi.",
+                )
+                return redirect("accounts:admin_user_manage", user_id=target.pk)
             new_pw = request.POST.get("new_password") or ""
             confirm_pw = request.POST.get("new_password_confirmation") or ""
             if not new_pw:
@@ -718,6 +752,9 @@ def admin_user_manage(request, user_id):
 def admin_user_toggle(request, user_id):
     """Aktifkan / nonaktifkan akun (tidak boleh untuk diri sendiri)."""
     target = User.objects.filter(pk=user_id).first()
+    denied = _deny_superuser_target(request, target, "admin_user_toggle")
+    if denied is not None:
+        return denied
     if target is None:
         messages.error(request, "User tidak ditemukan.")
     elif target.pk == request.user.pk:
@@ -1465,6 +1502,9 @@ def admin_reset_ratelimit(request):
         )
     elif unlock_user_id.isdigit():
         target = User.objects.filter(pk=int(unlock_user_id)).first()
+        denied = _deny_superuser_target(request, target, "admin_unlock_user")
+        if denied is not None:
+            return denied
         if target:
             target.failed_login_attempts = 0
             target.locked_until = None

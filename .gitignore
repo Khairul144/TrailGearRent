@@ -28,6 +28,8 @@ media/
 backup_data_local.json
 *.json.bak
 *.sql
+*.dump
+*.enc
 *.bak
 *.tmp
 
