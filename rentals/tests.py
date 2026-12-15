@@ -2056,3 +2056,59 @@ class P1CheckoutAndConcurrencyTests(RentalTestBase):
             services.create_order_from_cart(cart, self.customer, payload)
         self.assertEqual(RentalOrder.objects.count(), 1)
 
+    def test_aud_h09_upload_payment_proof_preserves_old_file_if_transaction_rolls_back(self):
+        from unittest.mock import patch
+
+        png_bytes = (
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+            b"\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc\xf8\xff\xff?"
+            b"\x00\x05\xfe\x02\xfeA\x89\x9e\x1c\x00\x00\x00\x00IEND\xaeB`\x82"
+        )
+        tmpdir = tempfile.mkdtemp(prefix="tg_proof_p1_")
+        try:
+            with override_settings(MEDIA_ROOT=tmpdir):
+                order = self.make_order(user=self.customer)
+                self.client.force_login(self.customer)
+                upload_url = reverse("rentals:upload_payment_proof", args=[order.order_code])
+
+                r1 = self.client.post(
+                    upload_url,
+                    {
+                        "payment_method": RentalOrder.PaymentMethod.TRANSFER_BCA,
+                        "payment_proof": SimpleUploadedFile("p1.png", png_bytes, content_type="image/png"),
+                    },
+                )
+                self.assertEqual(r1.status_code, 302)
+                order.refresh_from_db()
+                old_name = order.payment_proof.name
+                self.assertTrue(order.payment_proof.storage.exists(old_name))
+
+                with patch("rentals.views.log_event", side_effect=RuntimeError("simulated crash")):
+                    with self.assertRaises(RuntimeError):
+                        self.client.post(
+                            upload_url,
+                            {
+                                "payment_method": RentalOrder.PaymentMethod.TRANSFER_BCA,
+                                "payment_proof": SimpleUploadedFile("p2.png", png_bytes, content_type="image/png"),
+                            },
+                        )
+
+                # File bukti lama wajib tetap utuh saat transaksi rollback (Review Focus #3)
+                self.assertTrue(order.payment_proof.storage.exists(old_name))
+                order.refresh_from_db()
+                self.assertEqual(order.payment_proof.name, old_name)
+
+                # Saat transaksi sukses & commit, file lama dibersihkan via on_commit
+                with self.captureOnCommitCallbacks(execute=True):
+                    r3 = self.client.post(
+                        upload_url,
+                        {
+                            "payment_method": RentalOrder.PaymentMethod.TRANSFER_BCA,
+                            "payment_proof": SimpleUploadedFile("p3.png", png_bytes, content_type="image/png"),
+                        },
+                    )
+                self.assertEqual(r3.status_code, 302)
+                self.assertFalse(order.payment_proof.storage.exists(old_name))
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+

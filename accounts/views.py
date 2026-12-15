@@ -891,14 +891,13 @@ def admin_product_form(request, product_id=None):
     from catalog.models import InventoryLog, Product
 
     instance = get_object_or_404(Product, pk=product_id) if product_id else None
-    old_available = instance.available_stock if instance else 0
 
     if request.method == "POST":
-        form = ProductForm(request.POST, request.FILES, instance=instance)
-        if form.is_valid():
-            with transaction.atomic():
-                obj = form.save()
-                if instance is None:
+        if instance is None:
+            form = ProductForm(request.POST, request.FILES, instance=None)
+            if form.is_valid():
+                with transaction.atomic():
+                    obj = form.save()
                     if obj.available_stock > 0:
                         InventoryLog.objects.create(
                             product=obj,
@@ -920,22 +919,19 @@ def admin_product_form(request, product_id=None):
                         ),
                     )
                     messages.success(request, f"Barang '{obj.name}' berhasil ditambahkan.")
-                else:
-                    if obj.available_stock != old_available:
-                        delta = obj.available_stock - old_available
-                        InventoryLog.objects.create(
-                            product=obj,
-                            changed_by=request.user,
-                            action=(
-                                InventoryLog.Action.RESTOCK
-                                if delta > 0
-                                else InventoryLog.Action.ADJUSTMENT
-                            ),
-                            quantity_change=delta,
-                            stock_before=old_available,
-                            stock_after=obj.available_stock,
-                            notes="Pembaruan data barang melalui Dashboard Admin",
-                        )
+                return redirect("accounts:admin_products")
+        else:
+            with transaction.atomic():
+                locked = get_object_or_404(
+                    Product.objects.select_for_update(), pk=product_id
+                )
+                form = ProductForm(request.POST, request.FILES, instance=locked)
+                if form.is_valid():
+                    obj = form.save(commit=False)
+                    # Pertahankan nilai stok dari DB di bawah lock (mutasi stok hanya lewat admin_product_stock).
+                    obj.total_stock = locked.total_stock
+                    obj.available_stock = locked.available_stock
+                    obj.save()
                     log_event(
                         request,
                         SecurityEvent.ADMIN_CATALOG_UPDATED,
@@ -943,12 +939,12 @@ def admin_product_form(request, product_id=None):
                         user=request.user,
                         description=(
                             f"action=edit_product product_id={obj.pk} "
-                            f"stock={old_available}->{obj.available_stock}/{obj.total_stock} "
+                            f"stock={obj.available_stock}/{obj.total_stock} "
                             f"active={obj.is_active}"
                         ),
                     )
                     messages.success(request, f"Perubahan barang '{obj.name}' berhasil disimpan.")
-            return redirect("accounts:admin_products")
+                    return redirect("accounts:admin_products")
         messages.error(
             request,
             _first_error_message(form) or "Data barang belum valid. Periksa input Anda.",

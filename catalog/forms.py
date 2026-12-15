@@ -100,6 +100,11 @@ class ProductForm(forms.ModelForm):
         self.fields["description"].required = False
         self.fields["is_featured"].required = False
         self.fields["is_active"].required = False
+        # Saat edit produk eksisting, stok dikunci read-only agar mutasi hanya lewat
+        # aksi atomik admin_product_stock (AUD-H09).
+        if self.instance and self.instance.pk:
+            self.fields["total_stock"].disabled = True
+            self.fields["available_stock"].disabled = True
 
     def clean_name(self):
         name = (self.cleaned_data.get("name") or "").strip()

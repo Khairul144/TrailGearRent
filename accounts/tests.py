@@ -1793,6 +1793,41 @@ class AdminDashboardComprehensiveSecurityTests(TestCase):
             ).exists()
         )
 
+    def test_aud_h09_admin_product_edit_cannot_overwrite_stock_while_add_still_sets_initial_stock(self):
+        from catalog.models import InventoryLog, Product
+
+        self.client.force_login(self.admin)
+        prod = Product.objects.create(
+            category=self.category,
+            name="Matras Uji Stok",
+            slug="matras-uji-stok",
+            price_per_day=10000,
+            total_stock=5,
+            available_stock=3,
+        )
+        logs_before = InventoryLog.objects.filter(product=prod).count()
+
+        res = self.client.post(
+            reverse("accounts:admin_product_edit", args=[prod.pk]),
+            {
+                "category": self.category.pk,
+                "name": "Matras Uji Stok Renamed",
+                "price_per_day": 12000,
+                "price_type": "FLAT",
+                "total_stock": 999,
+                "available_stock": 999,
+                "condition": "SANGAT_BAIK",
+                "is_active": "1",
+            },
+        )
+        self.assertRedirects(res, reverse("accounts:admin_products"))
+        prod.refresh_from_db()
+        self.assertEqual(prod.name, "Matras Uji Stok Renamed")
+        self.assertEqual(prod.price_per_day, 12000)
+        self.assertEqual(prod.total_stock, 5)
+        self.assertEqual(prod.available_stock, 3)
+        self.assertEqual(InventoryLog.objects.filter(product=prod).count(), logs_before)
+
     def test_reject_payment_proof_and_maker_checker_enforcement(self):
         from datetime import date, timedelta
         from django.core.files.base import ContentFile
