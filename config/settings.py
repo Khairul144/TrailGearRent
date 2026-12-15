@@ -348,6 +348,24 @@ _security_file_handler = (
     }
 )
 
+_honeypot_file_handler = (
+    {
+        "class": "logging.handlers.WatchedFileHandler",
+        "filename": str(LOG_DIR / "honeypot.log"),
+        "encoding": "utf-8",
+        "formatter": "security",
+    }
+    if _use_watched_log
+    else {
+        "class": "logging.handlers.RotatingFileHandler",
+        "filename": str(LOG_DIR / "honeypot.log"),
+        "maxBytes": 5 * 1024 * 1024,
+        "backupCount": 3,
+        "encoding": "utf-8",
+        "formatter": "security",
+    }
+)
+
 LOGGING = {
     "version": 1,
     "disable_existing_loggers": False,
@@ -361,6 +379,7 @@ LOGGING = {
     },
     "handlers": {
         "security_file": _security_file_handler,
+        "honeypot_file": _honeypot_file_handler,
         "console": {
             "class": "logging.StreamHandler",
             "formatter": "verbose",
@@ -369,6 +388,11 @@ LOGGING = {
     "loggers": {
         "trailgear.security": {
             "handlers": ["security_file", "console"],
+            "level": "INFO",
+            "propagate": False,
+        },
+        "trailgear.honeypot": {
+            "handlers": ["honeypot_file"],
             "level": "INFO",
             "propagate": False,
         },

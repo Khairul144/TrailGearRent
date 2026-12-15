@@ -2038,65 +2038,72 @@ class HoneypotTrapTests(TestCase):
         cache.clear()
 
     def test_phpmyadmin_get_and_post_logs_event_without_password(self):
-        resp_get = self.client.get("/phpmyadmin/")
-        self.assertEqual(resp_get.status_code, 200)
-        self.assertContains(resp_get, "php")
-        self.assertEqual(resp_get["X-Robots-Tag"], "noindex, nofollow")
+        with self.assertLogs("trailgear.honeypot", level="INFO") as cm:
+            resp_get = self.client.get("/phpmyadmin/")
+            self.assertEqual(resp_get.status_code, 200)
+            self.assertContains(resp_get, "php")
+            self.assertEqual(resp_get["X-Robots-Tag"], "noindex, nofollow")
 
-        resp_post = self.client.post(
-            "/phpmyadmin/",
-            {"pma_username": "root_hacker", "pma_password": "RahasiaScanner999!"},
-        )
-        self.assertEqual(resp_post.status_code, 401)
-        self.assertContains(resp_post, "Access denied", status_code=401)
+            resp_post = self.client.post(
+                "/phpmyadmin/",
+                {"pma_username": "root_hacker", "pma_password": "RahasiaScanner999!"},
+            )
+            self.assertEqual(resp_post.status_code, 401)
+            self.assertContains(resp_post, "Access denied", status_code=401)
 
-        events = SecurityEvent.objects.filter(description__startswith="[HONEYPOT]")
-        self.assertEqual(events.count(), 2)
-        latest = events.first()
-        self.assertEqual(latest.event_type, SecurityEvent.ACCESS_DENIED)
-        self.assertEqual(latest.status, SecurityEvent.STATUS_BLOCKED)
-        self.assertIn("attempted_user='root_hacker'", latest.description)
-        self.assertNotIn("RahasiaScanner999!", latest.description)
+        self.assertEqual(len(cm.output), 2)
+        joined = " | ".join(cm.output)
+        self.assertIn("[HONEYPOT]", joined)
+        self.assertIn("attempted_user='root_hacker'", joined)
+        self.assertNotIn("RahasiaScanner999!", joined)
+        self.assertEqual(SecurityEvent.objects.count(), 0)
 
     def test_wp_login_and_probe_traps_logged(self):
-        resp_wp = self.client.post(
-            "/wp-login.php",
-            {"log": "wp_admin_bot", "pwd": "SecretBotPass123!"},
-        )
-        self.assertEqual(resp_wp.status_code, 401)
-        self.assertContains(resp_wp, "Remember Me", status_code=401)
-        self.assertContains(resp_wp, "wp_admin_bot", status_code=401)
-        resp_lost = self.client.get("/wp-login.php?action=lostpassword")
-        self.assertEqual(resp_lost.status_code, 200)
-        self.assertContains(resp_lost, "Get New Password")
-        resp_sql = self.client.get("/backup.sql")
-        self.assertEqual(resp_sql.status_code, 403)
-        resp_xml = self.client.get("/xmlrpc.php")
-        self.assertEqual(resp_xml.status_code, 405)
-
-        descs = list(
-            SecurityEvent.objects.filter(description__startswith="[HONEYPOT]").values_list(
-                "description", flat=True
+        with self.assertLogs("trailgear.honeypot", level="INFO") as cm:
+            resp_wp = self.client.post(
+                "/wp-login.php",
+                {"log": "wp_admin_bot", "pwd": "SecretBotPass123!"},
             )
-        )
-        self.assertEqual(len(descs), 4)
-        joined = " | ".join(descs)
+            self.assertEqual(resp_wp.status_code, 401)
+            self.assertContains(resp_wp, "Remember Me", status_code=401)
+            self.assertContains(resp_wp, "wp_admin_bot", status_code=401)
+            resp_lost = self.client.get("/wp-login.php?action=lostpassword")
+            self.assertEqual(resp_lost.status_code, 200)
+            self.assertContains(resp_lost, "Get New Password")
+            resp_sql = self.client.get("/backup.sql")
+            self.assertEqual(resp_sql.status_code, 403)
+            resp_xml = self.client.get("/xmlrpc.php")
+            self.assertEqual(resp_xml.status_code, 405)
+
+        self.assertEqual(len(cm.output), 4)
+        joined = " | ".join(cm.output)
         self.assertIn("trap=wp-login", joined)
         self.assertIn("attempted_user='wp_admin_bot'", joined)
         self.assertIn("trap=sql-backup", joined)
         self.assertIn("trap=xmlrpc", joined)
         self.assertNotIn("SecretBotPass123!", joined)
+        self.assertEqual(SecurityEvent.objects.count(), 0)
 
-    def test_honeypot_anti_flood_returns_429_after_quota(self):
-        for _ in range(8):
-            r = self.client.get("/pma/")
-            self.assertEqual(r.status_code, 200)
-        r9 = self.client.get("/pma/")
-        self.assertEqual(r9.status_code, 429)
-        self.assertEqual(
-            SecurityEvent.objects.filter(description__startswith="[HONEYPOT]").count(),
-            8,
-        )
+    def test_honeypot_anti_flood_returns_429_after_quota_and_never_sleeps(self):
+        from unittest.mock import patch
+        from django.http import HttpRequest
+        from accounts import honeypot as hp
+
+        self.assertFalse(hasattr(hp, "time"))
+        with self.assertLogs("trailgear.honeypot", level="INFO") as cm:
+            with patch("time.sleep", side_effect=AssertionError("WSGI worker must not sleep")):
+                for _ in range(8):
+                    r = self.client.get("/pma/")
+                    self.assertEqual(r.status_code, 200)
+                with patch.object(
+                    HttpRequest,
+                    "_load_post_and_files",
+                    side_effect=AssertionError("POST body must not be parsed when quota exceeded"),
+                ):
+                    r9 = self.client.post("/phpmyadmin/", {"pma_username": "flood"})
+                    self.assertEqual(r9.status_code, 429)
+        self.assertEqual(len(cm.output), 8)
+        self.assertEqual(SecurityEvent.objects.count(), 0)
 
 
 class Argon2AndAccountPiiEncryptionTests(BaseAuthTest):
