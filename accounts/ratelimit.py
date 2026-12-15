@@ -69,10 +69,22 @@ def register_key(ip):
     return f"rl:register:{ip}"
 
 
+def login_ip_key(ip):
+    return f"rl:login:ip:{ip}"
+
+
+def login_id_key(ip, identifier):
+    return f"rl:login:id:{ip}:{identity_hash(identifier)}"
+
+
+def login_user_key(user_pk):
+    return f"rl:login:uid:{user_pk}"
+
+
 def login_keys(ip, identifier):
-    keys = [f"rl:login:ip:{ip}"]
+    keys = [login_ip_key(ip)]
     if identifier:
-        keys.append(f"rl:login:id:{ip}:{identity_hash(identifier)}")
+        keys.append(login_id_key(ip, identifier))
     return keys
 
 
@@ -104,32 +116,46 @@ def register_blocked(ip):
     return is_blocked(register_key(ip), settings.RATE_LIMIT_REGISTER_ATTEMPTS)
 
 
-def login_blocked(ip, identifier):
+def login_blocked(ip, identifier, user_pk=None):
     limit = settings.RATE_LIMIT_LOGIN_ATTEMPTS
-    return any(is_blocked(k, limit) for k in login_keys(ip, identifier))
+    if any(is_blocked(k, limit) for k in login_keys(ip, identifier)):
+        return True
+    if user_pk is not None:
+        user_limit = getattr(settings, "RATE_LIMIT_LOGIN_USER_ATTEMPTS", limit * 2)
+        if is_blocked(login_user_key(user_pk), user_limit):
+            return True
+    return False
 
 
-def login_bump(ip, identifier):
+def login_bump(ip, identifier, user_pk=None):
     window = settings.RATE_LIMIT_LOGIN_WINDOW
     for key in login_keys(ip, identifier):
         bump(key, window)
+    if user_pk is not None:
+        bump(login_user_key(user_pk), window)
 
 
-def login_reset(ip, identifier):
-    for key in login_keys(ip, identifier):
-        cache.delete(key)
+def login_reset(ip, identifier, user_pk=None):
+    """Reset counter per-identitas & per-user tanpa menghapus counter IP bersama (AUD-H03)."""
+    if identifier:
+        cache.delete(login_id_key(ip, identifier))
+    if user_pk is not None:
+        cache.delete(login_user_key(user_pk))
 
 
-def reset_ip(ip, identifiers=()):
+def reset_ip(ip, identifiers=(), user_pks=()):
     """Hapus seluruh counter rate-limit (register & login) untuk satu IP."""
     if not ip:
         return
     ip = ip.strip()
     cache.delete(register_key(ip))
-    cache.delete(f"rl:login:ip:{ip}")
+    cache.delete(login_ip_key(ip))
     for ident in identifiers:
         if ident:
-            cache.delete(f"rl:login:id:{ip}:{identity_hash(ident)}")
+            cache.delete(login_id_key(ip, ident))
+    for pk in user_pks:
+        if pk is not None:
+            cache.delete(login_user_key(pk))
 
 
 def reset_all():

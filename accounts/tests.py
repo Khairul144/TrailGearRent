@@ -2472,6 +2472,60 @@ class P0SecurityHardeningTests(BaseAuthTest):
         self.assertEqual(actual_pairs, set(ADMIN_ALLOWED_PERMISSIONS))
 
 
+class P1AuthRateLimitTests(BaseAuthTest):
+    """Regresi P1 AUD-H03: isolasi counter IP vs identitas & rate limit per-user."""
+
+    def test_aud_h03_attacker_valid_login_cannot_reset_shared_ip_counter(self):
+        victim1 = self.make_user(username="rl_victim1", email="rl_victim1@example.com")
+        victim2 = self.make_user(username="rl_victim2", email="rl_victim2@example.com")
+        attacker = self.make_user(username="rl_attacker", email="rl_attacker@example.com")
+
+        for _ in range(4):
+            r = self.client.post(
+                reverse("accounts:login"),
+                {"username": victim1.username, "password": "Wrong!Pass1"},
+            )
+            self.assertEqual(r.status_code, 200)
+
+        # Attacker logs into own valid account from same IP and logs out (must NOT reset shared IP counter)
+        ok = self.client.post(
+            reverse("accounts:login"),
+            {"username": attacker.username, "password": GOOD_PASSWORD},
+        )
+        self.assertEqual(ok.status_code, 302)
+        self.client.post(reverse("accounts:logout"))
+
+        # 5th total failure from same IP (different target) reaches IP limit -> 6th MUST be 429
+        r5 = self.client.post(
+            reverse("accounts:login"),
+            {"username": victim2.username, "password": "Wrong!Pass2"},
+        )
+        r6 = self.client.post(
+            reverse("accounts:login"),
+            {"username": victim2.username, "password": "Wrong!Pass3"},
+        )
+        self.assertEqual(r5.status_code, 200)
+        self.assertEqual(r6.status_code, 429)
+
+    def test_aud_h03_per_user_rate_limit_blocks_distributed_ip_spraying(self):
+        victim = self.make_user(username="spray_victim", email="spray_victim@example.com")
+        limit = settings.RATE_LIMIT_LOGIN_USER_ATTEMPTS
+        with override_settings(ACCOUNT_LOCKOUT_THRESHOLD=99):
+            for idx in range(limit):
+                res = self.client.post(
+                    reverse("accounts:login"),
+                    {"username": victim.username, "password": "Wrong!Pass1"},
+                    REMOTE_ADDR=f"203.0.113.{idx + 1}",
+                )
+                self.assertEqual(res.status_code, 200)
+            blocked = self.client.post(
+                reverse("accounts:login"),
+                {"username": victim.username, "password": "Wrong!Pass1"},
+                REMOTE_ADDR="203.0.113.200",
+            )
+            self.assertEqual(blocked.status_code, 429)
+
+
 
 
 

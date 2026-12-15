@@ -157,7 +157,16 @@ def login_view(request):
         identifier = (request.POST.get("username") or "").strip()
         password = request.POST.get("password") or ""
 
-        if ratelimit.login_blocked(ip, identifier):
+        # Akun yang cocok dengan identifier (bila ada). Dipakai untuk rate limit per-user & lockout.
+        known = None
+        if identifier:
+            known = (
+                User.objects.filter(username__iexact=identifier).first()
+                or User.objects.filter(email__iexact=identifier).first()
+            )
+        known_pk = known.pk if known is not None else None
+
+        if ratelimit.login_blocked(ip, identifier, user_pk=known_pk):
             log_event(
                 request,
                 SecurityEvent.RATE_LIMIT_LOGIN,
@@ -175,18 +184,10 @@ def login_view(request):
                 status=429,
             )
 
-        # Akun yang cocok dengan identifier (bila ada). Dipakai untuk lockout.
-        known = None
-        if identifier:
-            known = (
-                User.objects.filter(username__iexact=identifier).first()
-                or User.objects.filter(email__iexact=identifier).first()
-            )
-
         # 1) Account lockout: tolak SEBELUM verifikasi password, sehingga
         #    password yang benar pun tidak bisa dipakai selama akun terkunci.
         if known is not None and known.is_locked:
-            ratelimit.login_bump(ip, identifier)
+            ratelimit.login_bump(ip, identifier, user_pk=known_pk)
             log_event(
                 request,
                 SecurityEvent.LOGIN_FAILED,
@@ -206,7 +207,7 @@ def login_view(request):
             user = authenticate(request, username=identifier, password=password)
 
         if user is not None:
-            ratelimit.login_reset(ip, identifier)
+            ratelimit.login_reset(ip, identifier, user_pk=user.pk)
             # 3) Login berhasil -> counter & lock direset.
             user.reset_login_lock()
             auth_login(request, user)
@@ -240,7 +241,7 @@ def login_view(request):
                     ),
                 )
 
-        ratelimit.login_bump(ip, identifier)
+        ratelimit.login_bump(ip, identifier, user_pk=known_pk)
 
         # Jika akunnya ada tapi nonaktif, catat sebagai ACCOUNT_DISABLED.
         if known is not None and not known.is_active:
@@ -627,7 +628,7 @@ def admin_user_manage(request, user_id):
                 extra_ips.append("127.0.0.1")
             for ip in set(ip_candidates + extra_ips):
                 if ip:
-                    ratelimit.reset_ip(ip, [target.username, target.email])
+                    ratelimit.reset_ip(ip, [target.username, target.email], user_pks=[target.pk])
             log_event(
                 request,
                 SecurityEvent.ADMIN_SECURITY_OVERRIDE,
@@ -1520,7 +1521,7 @@ def admin_reset_ratelimit(request):
                 extra_ips.append("127.0.0.1")
             for cand_ip in set(ip_candidates + extra_ips):
                 if cand_ip:
-                    ratelimit.reset_ip(cand_ip, [target.username, target.email])
+                    ratelimit.reset_ip(cand_ip, [target.username, target.email], user_pks=[target.pk])
             log_event(
                 request,
                 SecurityEvent.ADMIN_SECURITY_OVERRIDE,
