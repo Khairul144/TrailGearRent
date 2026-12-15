@@ -371,96 +371,100 @@ def _safe_delete_storage(storage, name: str) -> None:
 @require_POST
 def upload_payment_proof(request, order_code):
     """Unggah / ganti bukti transfer secara atomik dengan select_for_update & on_commit (AUD-H09)."""
+    denied_order_code = None
     with transaction.atomic():
         order = get_object_or_404(
             RentalOrder.objects.select_for_update(), order_code=order_code
         )
 
-        # 1) Otorisasi kepemilikan (anti-IDOR).
+        # 1) Otorisasi kepemilikan (anti-IDOR) — raise di luar atomic agar audit log tidak rollback.
         if order.user_id != request.user.pk:
-            log_event(
-                request,
-                SecurityEvent.ACCESS_DENIED,
-                SecurityEvent.STATUS_BLOCKED,
-                user=request.user,
-                description=f"upload_proof IDOR order={order.order_code}",
+            denied_order_code = order.order_code
+        else:
+            # 2) Status harus masih menunggu pembayaran.
+            if not order.can_upload_payment_proof():
+                messages.error(
+                    request,
+                    "Bukti pembayaran tidak dapat diunggah karena pesanan sudah "
+                    f"{order.get_status_display()}.",
+                )
+                return redirect("rentals:order_detail", order_code=order.order_code)
+
+            # 3) COD tidak memakai bukti transfer.
+            if order.payment_method == RentalOrder.PaymentMethod.CASH:
+                messages.info(
+                    request,
+                    "Pesanan ini memakai pembayaran tunai (COD) di kasir toko, "
+                    "jadi tidak perlu unggah bukti transfer.",
+                )
+                return redirect("rentals:order_detail", order_code=order.order_code)
+
+            old_name = order.payment_proof.name if order.payment_proof else ""
+            form = PaymentProofUploadForm(request.POST, request.FILES, instance=order)
+
+            if not form.is_valid():
+                file_errors = form.errors.get("payment_proof")
+                if file_errors:
+                    log_event(
+                        request,
+                        SecurityEvent.PAYMENT_PROOF_REJECTED,
+                        SecurityEvent.STATUS_BLOCKED,
+                        user=request.user,
+                        description=(
+                            f"order={order.order_code} alasan=validasi berkas"
+                        ),
+                    )
+                return render(
+                    request,
+                    "rentals/order_detail.html",
+                    _order_detail_context(request, order, proof_form=form),
+                    status=400,
+                )
+
+            order = form.save(commit=False)
+            order.payment_proof_uploaded_at = timezone.now()
+            order.save(
+                update_fields=[
+                    "payment_method",
+                    "payment_proof",
+                    "payment_proof_uploaded_at",
+                    "updated_at",
+                ]
             )
-            raise PermissionDenied("Anda tidak berhak mengunggah bukti untuk pesanan ini.")
+            new_name = order.payment_proof.name if order.payment_proof else ""
+            storage = order.payment_proof.storage if order.payment_proof else None
 
-        # 2) Status harus masih menunggu pembayaran.
-        if not order.can_upload_payment_proof():
-            messages.error(
-                request,
-                "Bukti pembayaran tidak dapat diunggah karena pesanan sudah "
-                f"{order.get_status_display()}.",
-            )
-            return redirect("rentals:order_detail", order_code=order.order_code)
-
-        # 3) COD tidak memakai bukti transfer.
-        if order.payment_method == RentalOrder.PaymentMethod.CASH:
-            messages.info(
-                request,
-                "Pesanan ini memakai pembayaran tunai (COD) di kasir toko, "
-                "jadi tidak perlu unggah bukti transfer.",
-            )
-            return redirect("rentals:order_detail", order_code=order.order_code)
-
-        old_name = order.payment_proof.name if order.payment_proof else ""
-        form = PaymentProofUploadForm(request.POST, request.FILES, instance=order)
-
-        if not form.is_valid():
-            file_errors = form.errors.get("payment_proof")
-            if file_errors:
+            try:
                 log_event(
                     request,
-                    SecurityEvent.PAYMENT_PROOF_REJECTED,
-                    SecurityEvent.STATUS_BLOCKED,
+                    SecurityEvent.PAYMENT_PROOF_UPLOADED,
+                    SecurityEvent.STATUS_SUCCESS,
                     user=request.user,
                     description=(
-                        f"order={order.order_code} alasan=validasi berkas"
+                        f"order={order.order_code} method={order.payment_method} "
+                        f"ext={order.payment_proof_ext} size={_proof_size(order)}"
                     ),
                 )
-            return render(
-                request,
-                "rentals/order_detail.html",
-                _order_detail_context(request, order, proof_form=form),
-                status=400,
-            )
+            except Exception:
+                if storage and new_name and new_name != old_name:
+                    _safe_delete_storage(storage, new_name)
+                raise
 
-        order = form.save(commit=False)
-        order.payment_proof_uploaded_at = timezone.now()
-        order.save(
-            update_fields=[
-                "payment_method",
-                "payment_proof",
-                "payment_proof_uploaded_at",
-                "updated_at",
-            ]
+            # Hapus berkas lama HANYA setelah transaksi commit (mencegah kehilangan bukti saat rollback).
+            if storage and old_name and old_name != new_name:
+                transaction.on_commit(
+                    lambda st=storage, fn=old_name: _safe_delete_storage(st, fn)
+                )
+
+    if denied_order_code is not None:
+        log_event(
+            request,
+            SecurityEvent.ACCESS_DENIED,
+            SecurityEvent.STATUS_BLOCKED,
+            user=request.user,
+            description=f"upload_proof IDOR order={denied_order_code}",
         )
-        new_name = order.payment_proof.name if order.payment_proof else ""
-        storage = order.payment_proof.storage if order.payment_proof else None
-
-        try:
-            log_event(
-                request,
-                SecurityEvent.PAYMENT_PROOF_UPLOADED,
-                SecurityEvent.STATUS_SUCCESS,
-                user=request.user,
-                description=(
-                    f"order={order.order_code} method={order.payment_method} "
-                    f"ext={order.payment_proof_ext} size={_proof_size(order)}"
-                ),
-            )
-        except Exception:
-            if storage and new_name and new_name != old_name:
-                _safe_delete_storage(storage, new_name)
-            raise
-
-        # Hapus berkas lama HANYA setelah transaksi commit (mencegah kehilangan bukti saat rollback).
-        if storage and old_name and old_name != new_name:
-            transaction.on_commit(
-                lambda st=storage, fn=old_name: _safe_delete_storage(st, fn)
-            )
+        raise PermissionDenied("Anda tidak berhak mengunggah bukti untuk pesanan ini.")
 
     messages.success(
         request,
