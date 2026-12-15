@@ -145,6 +145,34 @@ def register(request):
 
 @sensitive_variables("password")
 @never_cache
+def admin_login_redirect(request):
+    """Arahkan /admin/login/ ke halaman /login/ TrailGear yang terkeras (AUD-H07).
+
+    User login non-staff mendapat HTTP 403 agar tidak terjadi redirect loop.
+    """
+    from urllib.parse import quote
+    from django.urls import reverse
+
+    admin_root = "/" + getattr(settings, "DJANGO_ADMIN_URL", "admin/").lstrip("/")
+    raw_next = request.GET.get("next") or request.POST.get("next") or ""
+    target = raw_next if _is_safe_next(request, raw_next) else admin_root
+
+    if request.user.is_authenticated:
+        if request.user.is_staff or request.user.is_superuser:
+            return redirect(target)
+        log_event(
+            request,
+            SecurityEvent.ACCESS_DENIED,
+            SecurityEvent.STATUS_BLOCKED,
+            user=request.user,
+            description=f"action=admin_login_denied path={request.path}",
+        )
+        return render(request, "accounts/403.html", {}, status=403)
+
+    return redirect(f"{reverse('accounts:login')}?next={quote(target, safe='/?=&')}")
+
+
+@never_cache
 def login_view(request):
     if request.user.is_authenticated:
         return redirect(post_login_url_name(request.user))

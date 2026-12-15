@@ -2584,6 +2584,53 @@ class P1LockoutAndArgonDosTests(BaseAuthTest):
         self.assertEqual(user.failed_login_attempts, 0)
 
 
+class P1UnifiedAdminLoginTests(BaseAuthTest):
+    """Regresi P1 AUD-H07: /admin/login/ lewat /login/ terkeras & backend tolak akun terkunci."""
+
+    def test_aud_h07_locked_staff_cannot_authenticate_directly_or_via_admin_login(self):
+        from django.contrib.auth import authenticate
+        from accounts.roles import ROLE_ADMIN, assign_role
+
+        staff = self.make_user(
+            username="locked_adm", email="locked_adm@example.com", is_staff=True
+        )
+        assign_role(staff, ROLE_ADMIN)
+        staff.locked_until = timezone.now() + timedelta(minutes=15)
+        staff.save(update_fields=["locked_until"])
+
+        self.assertIsNone(authenticate(username=staff.username, password=GOOD_PASSWORD))
+
+        res_get = self.client.get("/admin/login/?next=/admin/")
+        self.assertEqual(res_get.status_code, 302)
+        self.assertTrue(res_get.url.startswith("/login/?next="))
+
+        res_post = self.client.post(
+            "/admin/login/",
+            {"username": staff.username, "password": GOOD_PASSWORD},
+        )
+        self.assertEqual(res_post.status_code, 302)
+        self.assertTrue(res_post.url.startswith("/login/"))
+        self.assertNotIn("_auth_user_id", self.client.session)
+
+    def test_aud_h07_authenticated_non_staff_hitting_admin_login_gets_403_no_redirect_loop(self):
+        from accounts.roles import ROLE_CUSTOMER, assign_role
+
+        cust = self.make_user(username="nonstaff_adm", email="nonstaff_adm@example.com")
+        assign_role(cust, ROLE_CUSTOMER)
+        self.client.force_login(cust)
+
+        res = self.client.get("/admin/login/?next=/admin/")
+        self.assertEqual(res.status_code, 403)
+        self.assertTrue(
+            SecurityEvent.objects.filter(
+                user=cust,
+                event_type=SecurityEvent.ACCESS_DENIED,
+                status=SecurityEvent.STATUS_BLOCKED,
+                description__contains="admin_login_denied",
+            ).exists()
+        )
+
+
 
 
 

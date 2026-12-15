@@ -5,6 +5,7 @@ from django.contrib import admin
 from django.urls import include, path
 from django.views.generic import RedirectView
 
+from accounts import views as accounts_views
 from catalog import views as catalog_views
 
 try:
@@ -39,6 +40,13 @@ if honeypot_views is not None:
 # nonaktif di produksi agar /admin/ mengembalikan 404 polosan).
 if getattr(settings, "ENABLE_DJANGO_ADMIN", settings.DEBUG):
     admin_path = getattr(settings, "DJANGO_ADMIN_URL", "admin/")
+    urlpatterns.append(
+        path(
+            f"{admin_path}login/",
+            accounts_views.admin_login_redirect,
+            name="django-admin-login",
+        )
+    )
     urlpatterns.append(path(admin_path, admin.site.urls))
 
 # Aset frontend yang direferensikan relatif oleh JavaScript lama
