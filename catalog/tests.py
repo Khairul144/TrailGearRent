@@ -364,3 +364,33 @@ class P1CatalogAdminAndSafeImageTests(TestCase):
             html = resp.content.decode("utf-8")
             self.assertNotIn("background-image:url(", html, f"Masih ada background-image di {url}")
             self.assertIn(f'src="{self.product.get_image_url()}"', html, f"Tag <img> hilang di {url}")
+
+    def test_review_product_clean_does_not_open_missing_persisted_image_but_still_blocks_uploaded_svg(self):
+        from django.core.exceptions import ValidationError
+        from django.core.files.uploadedfile import SimpleUploadedFile
+
+        persisted = Product(
+            category=self.category,
+            name="Persisted Missing Media",
+            slug="persisted-missing-media",
+            price_per_day=15000,
+            total_stock=2,
+            available_stock=2,
+            image="products/does_not_exist_on_disk.png",
+        )
+        # Tidak boleh membuka berkas di disk atau melempar FileNotFoundError
+        persisted.full_clean()
+
+        svg_prod = Product(
+            category=self.category,
+            name="Uploaded SVG Model",
+            slug="uploaded-svg-model",
+            price_per_day=15000,
+            total_stock=2,
+            available_stock=2,
+            image=SimpleUploadedFile(
+                "evil.svg", b"<svg xmlns='http://www.w3.org/2000/svg'/>", content_type="image/svg+xml"
+            ),
+        )
+        with self.assertRaises(ValidationError):
+            svg_prod.full_clean()

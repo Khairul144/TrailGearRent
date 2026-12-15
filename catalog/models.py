@@ -184,7 +184,11 @@ class Product(models.Model):
             except ValidationError as exc:
                 raise ValidationError({"image_filename": exc.messages}) from exc
         if self.image:
-            raw_file = getattr(self.image, "file", None)
+            raw_file = (
+                self.image
+                if isinstance(self.image, UploadedFile)
+                else getattr(self.image, "_file", None)
+            )
             if isinstance(raw_file, UploadedFile):
                 try:
                     validate_product_image(raw_file)

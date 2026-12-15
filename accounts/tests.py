@@ -2672,6 +2672,115 @@ class P1UnifiedAdminLoginTests(BaseAuthTest):
             ).exists()
         )
 
+    def test_review_login_view_sensitive_variables_and_admin_login_redirect_edge_cases(self):
+        import sys
+        from unittest.mock import patch
+        from urllib.parse import parse_qs, urlsplit
+        from django.views.debug import SafeExceptionReporterFilter
+        from accounts.roles import ROLE_ADMIN, assign_role
+        from accounts.views import login_view
+
+        # login_view wajib menyembunyikan variabel lokal `password` saat terjadi exception
+        user = self.make_user(username="sens_u", email="sens_u@example.com")
+        secret_pw = "SuperSecret!Pass2026"
+        tb = None
+        with patch("accounts.views.authenticate", side_effect=RuntimeError("boom")):
+            try:
+                self.client.post(
+                    reverse("accounts:login"),
+                    {"username": user.username, "password": secret_pw},
+                )
+            except RuntimeError:
+                tb = sys.exc_info()[2]
+        self.assertIsNotNone(tb)
+        # Temukan frame milik login_view dan pastikan password terscrub oleh SafeExceptionReporterFilter
+        filt = SafeExceptionReporterFilter()
+        login_frame = None
+        cur = tb
+        while cur is not None:
+            if cur.tb_frame.f_code.co_name == "login_view":
+                login_frame = cur.tb_frame
+                break
+            cur = cur.tb_next
+        self.assertIsNotNone(login_frame)
+        scrubbed = dict(filt.get_traceback_frame_variables(None, login_frame))
+        self.assertEqual(scrubbed.get("password"), SafeExceptionReporterFilter.cleansed_substitute)
+        self.assertEqual(getattr(login_view.__wrapped__, "sensitive_variables", None), ("password",))
+
+        # Multi-param ?next= harus ter-encode penuh (tidak memotong &q=budi)
+        deep_next = "/admin/accounts/user/?is_active__exact=1&q=budi"
+        res_anon = self.client.get("/admin/login/", {"next": deep_next})
+        self.assertEqual(res_anon.status_code, 302)
+        parsed = urlsplit(res_anon.url)
+        self.assertEqual(parsed.path, "/login/")
+        self.assertEqual(parse_qs(parsed.query).get("next"), [deep_next])
+
+        # Staff yang sudah login mengunjungi /admin/login/?next=/admin/login/ tidak boleh loop
+        staff = self.make_user(username="staff_noloop", email="staff_noloop@example.com", is_staff=True)
+        assign_role(staff, ROLE_ADMIN)
+        self.client.force_login(staff)
+        res_loop = self.client.get("/admin/login/?next=/admin/login/")
+        self.assertEqual(res_loop.status_code, 302)
+        self.assertEqual(res_loop.url, "/admin/")
+
+        # Superuser tanpa is_staff=True wajib ditolak 403 agar tidak bounce antara /admin/ dan /admin/login/
+        su_nonstaff = self.make_user(
+            username="su_nostaff",
+            email="su_nostaff@example.com",
+            is_staff=False,
+            is_superuser=True,
+        )
+        self.client.force_login(su_nonstaff)
+        res_su = self.client.get("/admin/login/?next=/admin/")
+        self.assertEqual(res_su.status_code, 403)
+
+    def test_review_admin_product_edit_preserves_db_stock_under_lock_even_without_disabled_fields(self):
+        from unittest.mock import patch
+        from accounts.roles import ROLE_ADMIN, assign_role
+        from catalog.forms import ProductForm
+        from catalog.models import Category, Product
+
+        admin_u = self.make_user(username="adm_lockstock", email="adm_lockstock@example.com", is_staff=True)
+        assign_role(admin_u, ROLE_ADMIN)
+        cat = Category.objects.create(name="Tenda Review", slug="tenda-review")
+        prod = Product.objects.create(
+            category=cat,
+            name="Tenda Lock",
+            slug="tenda-lock",
+            price_per_day=30000,
+            total_stock=5,
+            available_stock=4,
+        )
+
+        orig_init = ProductForm.__init__
+
+        def unlocked_init(form_self, *args, **kwargs):
+            orig_init(form_self, *args, **kwargs)
+            form_self.fields["total_stock"].disabled = False
+            form_self.fields["available_stock"].disabled = False
+
+        self.client.force_login(admin_u)
+        with patch.object(ProductForm, "__init__", unlocked_init):
+            res = self.client.post(
+                reverse("accounts:admin_product_edit", args=[prod.pk]),
+                {
+                    "category": cat.pk,
+                    "name": "Tenda Lock Updated",
+                    "slug": prod.slug,
+                    "price_per_day": 35000,
+                    "price_type": "FLAT",
+                    "total_stock": 999,
+                    "available_stock": 888,
+                    "condition": "SANGAT_BAIK",
+                    "is_active": "on",
+                },
+            )
+        self.assertEqual(res.status_code, 302)
+        prod.refresh_from_db()
+        self.assertEqual(prod.name, "Tenda Lock Updated")
+        self.assertEqual(prod.total_stock, 5)
+        self.assertEqual(prod.available_stock, 4)
+
 
 
 

@@ -2037,6 +2037,33 @@ class P1CheckoutAndConcurrencyTests(RentalTestBase):
         self.assertEqual(res.status_code, 200)
         self.assertEqual(RentalOrder.objects.count(), 0)
 
+    def test_review_stale_cart_uses_timezone_localdate_not_naive_utc_today(self):
+        from unittest.mock import patch
+
+        cart = Cart.objects.create(user=self.customer)
+        # Item bertanggal hari ini menurut OS, tapi WIB localdate sudah keesokan harinya
+        CartItem.objects.create(
+            cart=cart,
+            product=self.product,
+            start_date=date.today(),
+            duration_days=1,
+            quantity=1,
+        )
+        wib_next_day = date.today() + timedelta(days=1)
+        with patch("rentals.services.timezone.localdate", return_value=wib_next_day):
+            self.assertTrue(services.cart_is_valid(cart))
+            with self.assertRaises(StockError):
+                services.create_order_from_cart(
+                    cart,
+                    self.customer,
+                    {
+                        "full_name": "Budi Santoso",
+                        "phone_number": "081234567890",
+                        "id_card_type": RentalOrder.IdCardType.KTP,
+                        "id_card_number": "3301234567890001",
+                    },
+                )
+
     def test_aud_h09_create_order_from_cart_is_atomic_and_rejects_second_call_on_empty_cart(self):
         cart = Cart.objects.create(user=self.customer)
         services.add_item_to_cart(

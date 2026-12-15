@@ -14,6 +14,7 @@ Tidak ada dependency eksternal: murni Django ORM + transaksi database.
 from datetime import date
 
 from django.db import transaction
+from django.utils import timezone
 
 from catalog.models import InventoryLog, Product
 
@@ -273,7 +274,7 @@ def cart_is_valid(cart: Cart):
     if not items:
         problems.append("Keranjang masih kosong.")
         return problems
-    today = date.today()
+    today = timezone.localdate()
     totals = {}
     for item in items:
         totals[item.product_id] = totals.get(item.product_id, 0) + item.quantity
@@ -299,7 +300,7 @@ def cart_is_valid(cart: Cart):
 # ---------------------------------------------------------------------------
 def create_order_from_cart(cart: Cart, user, data: dict) -> RentalOrder:
     """Ubah Cart menjadi RentalOrder secara atomik; jadwal diturunkan mutlak dari keranjang (AUD-H02/H09)."""
-    today = date.today()
+    today = timezone.localdate()
 
     with transaction.atomic():
         locked_cart = Cart.objects.select_for_update().get(pk=cart.pk)

@@ -143,22 +143,28 @@ def register(request):
     )
 
 
-@sensitive_variables("password")
 @never_cache
 def admin_login_redirect(request):
     """Arahkan /admin/login/ ke halaman /login/ TrailGear yang terkeras (AUD-H07).
 
     User login non-staff mendapat HTTP 403 agar tidak terjadi redirect loop.
     """
-    from urllib.parse import quote
+    from urllib.parse import urlencode, urlsplit
     from django.urls import reverse
 
     admin_root = "/" + getattr(settings, "DJANGO_ADMIN_URL", "admin/").lstrip("/")
+    admin_login_path = f"{admin_root.rstrip('/')}/login"
     raw_next = request.GET.get("next") or request.POST.get("next") or ""
-    target = raw_next if _is_safe_next(request, raw_next) else admin_root
+    if (
+        _is_safe_next(request, raw_next)
+        and urlsplit(raw_next).path.rstrip("/") != admin_login_path
+    ):
+        target = raw_next
+    else:
+        target = admin_root
 
     if request.user.is_authenticated:
-        if request.user.is_staff or request.user.is_superuser:
+        if request.user.is_active and request.user.is_staff:
             return redirect(target)
         log_event(
             request,
@@ -169,10 +175,11 @@ def admin_login_redirect(request):
         )
         return render(request, "accounts/403.html", {}, status=403)
 
-    return redirect(f"{reverse('accounts:login')}?next={quote(target, safe='/?=&')}")
+    return redirect(f"{reverse('accounts:login')}?{urlencode({'next': target})}")
 
 
 @never_cache
+@sensitive_variables("password")
 def login_view(request):
     if request.user.is_authenticated:
         return redirect(post_login_url_name(request.user))
@@ -925,12 +932,14 @@ def admin_product_form(request, product_id=None):
                 locked = get_object_or_404(
                     Product.objects.select_for_update(), pk=product_id
                 )
+                orig_total_stock = locked.total_stock
+                orig_available_stock = locked.available_stock
                 form = ProductForm(request.POST, request.FILES, instance=locked)
                 if form.is_valid():
                     obj = form.save(commit=False)
                     # Pertahankan nilai stok dari DB di bawah lock (mutasi stok hanya lewat admin_product_stock).
-                    obj.total_stock = locked.total_stock
-                    obj.available_stock = locked.available_stock
+                    obj.total_stock = orig_total_stock
+                    obj.available_stock = orig_available_stock
                     obj.save()
                     log_event(
                         request,
@@ -945,6 +954,9 @@ def admin_product_form(request, product_id=None):
                     )
                     messages.success(request, f"Perubahan barang '{obj.name}' berhasil disimpan.")
                     return redirect("accounts:admin_products")
+                locked.total_stock = orig_total_stock
+                locked.available_stock = orig_available_stock
+                instance = locked
         messages.error(
             request,
             _first_error_message(form) or "Data barang belum valid. Periksa input Anda.",
