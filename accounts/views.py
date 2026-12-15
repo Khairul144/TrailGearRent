@@ -184,6 +184,26 @@ def login_view(request):
                 status=429,
             )
 
+        form = LoginForm(request.POST)
+        if not form.is_valid():
+            # Tolak input kosong atau password > 128 karakter sebelum Argon2id & lockout (AUD-H04/H05).
+            ratelimit.login_bump(ip, identifier)
+            log_event(
+                request,
+                SecurityEvent.LOGIN_FAILED,
+                SecurityEvent.STATUS_FAILURE,
+                user=None,
+                description=f"identifier={identifier[:64]!r}",
+            )
+            return render(
+                request,
+                "accounts/login.html",
+                {"form": LoginForm(), "error": GENERIC_LOGIN_ERROR, "next": next_url},
+            )
+
+        identifier = form.cleaned_data["username"].strip()
+        password = form.cleaned_data["password"]
+
         # 1) Account lockout: tolak SEBELUM verifikasi password, sehingga
         #    password yang benar pun tidak bisa dipakai selama akun terkunci.
         if known is not None and known.is_locked:
@@ -202,9 +222,7 @@ def login_view(request):
                 {"form": LoginForm(), "error": error, "next": next_url},
             )
 
-        user = None
-        if identifier and password:
-            user = authenticate(request, username=identifier, password=password)
+        user = authenticate(request, username=identifier, password=password)
 
         if user is not None:
             ratelimit.login_reset(ip, identifier, user_pk=user.pk)

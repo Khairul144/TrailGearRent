@@ -2526,6 +2526,64 @@ class P1AuthRateLimitTests(BaseAuthTest):
             self.assertEqual(blocked.status_code, 429)
 
 
+class P1LockoutAndArgonDosTests(BaseAuthTest):
+    """Regresi P1 AUD-H04 (post-expiry lockout DoS) & AUD-H05 (128-char cap & single backend)."""
+
+    def test_aud_h04_expired_lockout_resets_counter_instead_of_relocking_on_single_fail(self):
+        user = self.make_user(username="exp_lock", email="exp_lock@example.com")
+        user.failed_login_attempts = settings.ACCOUNT_LOCKOUT_THRESHOLD
+        user.locked_until = timezone.now() - timedelta(minutes=1)
+        user.save(update_fields=["failed_login_attempts", "locked_until"])
+
+        res = self.client.post(
+            reverse("accounts:login"),
+            {"username": user.username, "password": "Wrong!Pass1"},
+        )
+        self.assertEqual(res.status_code, 200)
+        user.refresh_from_db()
+        self.assertEqual(user.failed_login_attempts, 1)
+        self.assertFalse(user.is_locked)
+        self.assertIsNone(user.locked_until)
+
+    def test_aud_h04_empty_password_does_not_increment_lockout_but_bumps_ip_ratelimit(self):
+        user = self.make_user(username="empty_pw_u", email="empty_pw@example.com")
+        for _ in range(settings.RATE_LIMIT_LOGIN_ATTEMPTS):
+            res = self.client.post(
+                reverse("accounts:login"),
+                {"username": user.username, "password": ""},
+            )
+            self.assertEqual(res.status_code, 200)
+        user.refresh_from_db()
+        self.assertEqual(user.failed_login_attempts, 0)
+        self.assertFalse(user.is_locked)
+        throttled = self.client.post(
+            reverse("accounts:login"),
+            {"username": user.username, "password": ""},
+        )
+        self.assertEqual(throttled.status_code, 429)
+
+    def test_aud_h05_overlong_password_rejected_before_argon2_and_single_backend_only(self):
+        from unittest.mock import patch
+
+        self.assertEqual(
+            settings.AUTHENTICATION_BACKENDS,
+            ["accounts.backends.EmailOrUsernameBackend"],
+        )
+        user = self.make_user(username="bigpw_u", email="bigpw@example.com")
+        huge_pw = "A" * 10000
+        with patch.object(
+            User, "check_password", side_effect=AssertionError("Argon2 must not run")
+        ) as mock_chk:
+            res = self.client.post(
+                reverse("accounts:login"),
+                {"username": user.username, "password": huge_pw},
+            )
+            self.assertEqual(res.status_code, 200)
+            mock_chk.assert_not_called()
+        user.refresh_from_db()
+        self.assertEqual(user.failed_login_attempts, 0)
+
+
 
 
 

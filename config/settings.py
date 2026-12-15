@@ -167,11 +167,10 @@ DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 
 AUTH_USER_MODEL = "accounts.User"
 
-# Login boleh memakai username ATAU email. ModelBackend tetap terpasang
-# sebagai cadangan (pengecekan permission / verifikasi hash).
+# Login boleh memakai username ATAU email. EmailOrUsernameBackend sudah mewarisi
+# ModelBackend (permission & group tetap bekerja tanpa hashing ganda saat gagal).
 AUTHENTICATION_BACKENDS = [
     "accounts.backends.EmailOrUsernameBackend",
-    "django.contrib.auth.backends.ModelBackend",
 ]
 
 LOGIN_URL = "/login/"

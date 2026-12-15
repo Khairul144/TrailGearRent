@@ -99,29 +99,36 @@ class User(AbstractUser):
         """Naikkan counter secara atomik; kunci akun bila mencapai threshold.
 
         Return True jika akun BARU terkunci pada pemanggilan ini.
-        Counter dinaikkan dengan F() expression sehingga dua request paralel
-        tidak saling menimpa (hindari lost update).
+        Jika masa lockout sebelumnya sudah berakhir, counter direset ke 1 agar
+        satu kegagalan pasca-expiry tidak langsung mengunci ulang permanen (AUD-H04).
         """
         from django.conf import settings
-        from django.db.models import F
 
+        now = timezone.now()
+        newly_locked = False
         with transaction.atomic():
-            User.objects.filter(pk=self.pk).update(
-                failed_login_attempts=F("failed_login_attempts") + 1
-            )
-            self.refresh_from_db(fields=["failed_login_attempts", "locked_until"])
-
-            # Sudah terkunci -> jangan diperpanjang (hindari lock berkepanjangan).
-            if self.is_locked:
+            locked = User.objects.select_for_update().get(pk=self.pk)
+            if locked.locked_until and locked.locked_until > now:
+                self.failed_login_attempts = locked.failed_login_attempts
+                self.locked_until = locked.locked_until
                 return False
 
-            if self.failed_login_attempts >= settings.ACCOUNT_LOCKOUT_THRESHOLD:
-                self.locked_until = timezone.now() + timedelta(
+            if locked.locked_until is not None and locked.locked_until <= now:
+                locked.failed_login_attempts = 1
+                locked.locked_until = None
+            else:
+                locked.failed_login_attempts += 1
+
+            if locked.failed_login_attempts >= settings.ACCOUNT_LOCKOUT_THRESHOLD:
+                locked.locked_until = now + timedelta(
                     minutes=settings.ACCOUNT_LOCKOUT_DURATION
                 )
-                User.objects.filter(pk=self.pk).update(locked_until=self.locked_until)
-                return True
-        return False
+                newly_locked = True
+
+            locked.save(update_fields=["failed_login_attempts", "locked_until"])
+            self.failed_login_attempts = locked.failed_login_attempts
+            self.locked_until = locked.locked_until
+        return newly_locked
 
     def reset_login_lock(self):
         """Reset counter dan lepaskan lock (dipanggil saat login berhasil)."""
