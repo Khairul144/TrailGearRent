@@ -237,6 +237,9 @@ def checkout(request):
 
     problems = services.cart_is_valid(cart)
 
+    derived_pickup = min(item.start_date for item in items)
+    derived_return = max(item.return_date for item in items)
+
     if request.method == "POST":
         form = CheckoutForm(request.POST, cart=cart)
         if not problems and form.is_valid():
@@ -259,8 +262,6 @@ def checkout(request):
             initial={
                 "full_name": request.user.display_name,
                 "phone_number": getattr(request.user, "phone_number", "") or "",
-                "pickup_plan_date": min(item.start_date for item in items),
-                "return_plan_date": max(item.return_date for item in items),
             },
         )
 
@@ -271,6 +272,8 @@ def checkout(request):
             "cart": cart,
             "items": items,
             "form": form,
+            "derived_pickup": derived_pickup,
+            "derived_return": derived_return,
             "cart_problems": problems,
             "total_rental_fee": sum(item.rental_price_total for item in items),
             "grand_total": sum(item.subtotal for item in items),

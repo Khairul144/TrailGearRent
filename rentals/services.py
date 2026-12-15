@@ -58,24 +58,38 @@ def _ensure_session_key(request) -> str:
 
 
 def _merge_cart(source: Cart, target: Cart):
-    """Pindahkan item source ke target lalu hapus source."""
-    for item in source.items.select_related("product"):
-        existing = target.items.filter(
-            product=item.product,
-            start_date=item.start_date,
-            duration_days=item.duration_days,
-        ).first()
-        if existing:
-            existing.quantity = min(
-                existing.quantity + item.quantity,
-                max(existing.product.available_stock, 1),
-            )
-            existing.save(update_fields=["quantity", "updated_at"])
-            item.delete()
-        else:
-            item.cart = target
-            item.save(update_fields=["cart", "updated_at"])
-    source.delete()
+    """Pindahkan item source ke target secara atomik lalu hapus source (AUD-H09)."""
+    if source.pk == target.pk:
+        return
+    with transaction.atomic():
+        locked_ids = sorted({source.pk, target.pk})
+        locked_map = {
+            c.pk: c
+            for c in Cart.objects.select_for_update()
+            .filter(pk__in=locked_ids)
+            .order_by("pk")
+        }
+        src = locked_map.get(source.pk)
+        tgt = locked_map.get(target.pk)
+        if src is None or tgt is None:
+            return
+        for item in src.items.select_related("product").order_by("pk"):
+            existing = tgt.items.filter(
+                product=item.product,
+                start_date=item.start_date,
+                duration_days=item.duration_days,
+            ).first()
+            if existing:
+                existing.quantity = min(
+                    existing.quantity + item.quantity,
+                    max(existing.product.available_stock, 1),
+                )
+                existing.save(update_fields=["quantity", "updated_at"])
+                item.delete()
+            else:
+                item.cart = tgt
+                item.save(update_fields=["cart", "updated_at"])
+        src.delete()
 
 
 def _session_cart(request, create: bool = True):
@@ -259,11 +273,17 @@ def cart_is_valid(cart: Cart):
     if not items:
         problems.append("Keranjang masih kosong.")
         return problems
+    today = date.today()
     totals = {}
     for item in items:
         totals[item.product_id] = totals.get(item.product_id, 0) + item.quantity
     for item in items:
         product = item.product
+        if item.start_date < today:
+            problems.append(
+                f"Tanggal ambil {product.name} ({item.start_date:%d-%m-%Y}) sudah terlewat. "
+                "Perbarui jadwal di keranjang."
+            )
         if not product.is_active:
             problems.append(f"{product.name} sudah tidak aktif.")
         elif totals[item.product_id] > product.available_stock:
@@ -278,27 +298,57 @@ def cart_is_valid(cart: Cart):
 # Checkout
 # ---------------------------------------------------------------------------
 def create_order_from_cart(cart: Cart, user, data: dict) -> RentalOrder:
-    """Ubah Cart menjadi RentalOrder. Cart dikosongkan bila berhasil."""
-    problems = cart_is_valid(cart)
-    if problems:
-        raise StockError(" ".join(problems))
-
-    items = list(cart.items.select_related("product"))
-    if not items:
-        raise CartError("Keranjang masih kosong.")
-
-    first_start = min(item.start_date for item in items)
-    last_return = max(item.return_date for item in items)
+    """Ubah Cart menjadi RentalOrder secara atomik; jadwal diturunkan mutlak dari keranjang (AUD-H02/H09)."""
+    today = date.today()
 
     with transaction.atomic():
+        locked_cart = Cart.objects.select_for_update().get(pk=cart.pk)
+        items = list(
+            locked_cart.items.select_related("product").order_by("product_id", "pk")
+        )
+        if not items:
+            raise CartError("Keranjang masih kosong.")
+
+        product_ids = sorted({item.product_id for item in items})
+        locked_products = {
+            p.pk: p
+            for p in Product.objects.select_for_update()
+            .filter(pk__in=product_ids)
+            .order_by("pk")
+        }
+
+        totals = {}
+        for item in items:
+            totals[item.product_id] = totals.get(item.product_id, 0) + item.quantity
+
+        problems = []
+        for item in items:
+            product = locked_products[item.product_id]
+            if item.start_date < today:
+                problems.append(
+                    f"Tanggal ambil {product.name} ({item.start_date:%d-%m-%Y}) sudah terlewat."
+                )
+            if not product.is_active:
+                problems.append(f"{product.name} sudah tidak aktif.")
+            elif totals[item.product_id] > product.available_stock:
+                problems.append(
+                    f"Stok {product.name} hanya {product.available_stock} unit, "
+                    f"sedangkan di keranjang {totals[item.product_id]} unit."
+                )
+        if problems:
+            raise StockError(" ".join(problems))
+
+        first_start = min(item.start_date for item in items)
+        last_return = max(item.return_date for item in items)
+
         order = RentalOrder.objects.create(
             user=user,
             full_name=data["full_name"],
             phone_number=data["phone_number"],
             id_card_number=data["id_card_number"],
             id_card_type=data["id_card_type"],
-            pickup_plan_date=data.get("pickup_plan_date") or first_start,
-            return_plan_date=data.get("return_plan_date") or last_return,
+            pickup_plan_date=first_start,
+            return_plan_date=last_return,
             payment_method=data.get("payment_method")
             or RentalOrder.PaymentMethod.TRANSFER_BCA,
             notes=data.get("notes", "").strip(),
@@ -306,10 +356,11 @@ def create_order_from_cart(cart: Cart, user, data: dict) -> RentalOrder:
         )
         rental_total = 0
         for item in items:
+            product = locked_products[item.product_id]
             order_item = RentalOrderItem.objects.create(
                 order=order,
-                product=item.product,
-                unit_price=item.product.price_per_day,
+                product=product,
+                unit_price=product.price_per_day,
                 quantity=item.quantity,
                 duration_days=item.duration_days,
             )
@@ -324,7 +375,7 @@ def create_order_from_cart(cart: Cart, user, data: dict) -> RentalOrder:
                 "updated_at",
             ]
         )
-        cart.items.all().delete()
+        locked_cart.items.all().delete()
 
     return order
 

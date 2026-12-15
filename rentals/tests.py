@@ -426,16 +426,15 @@ class CheckoutTests(RentalTestBase):
 
     def test_checkout_rejects_past_pickup_date(self):
         cart = Cart.objects.create(user=self.customer)
-        services.add_item_to_cart(
-            cart, self.product, start_date=TOMORROW, duration_days=1, quantity=1
+        CartItem.objects.create(
+            cart=cart,
+            product=self.product,
+            start_date=date.today() - timedelta(days=2),
+            duration_days=1,
+            quantity=1,
         )
         self.client.force_login(self.customer)
-        self.client.post(
-            reverse("rentals:checkout"),
-            self._payload(
-                pickup_plan_date=(date.today() - timedelta(days=2)).isoformat()
-            ),
-        )
+        self.client.post(reverse("rentals:checkout"), self._payload())
         self.assertEqual(RentalOrder.objects.count(), 0)
 
     def test_order_detail_forbidden_for_other_customer(self):
@@ -1976,4 +1975,84 @@ class P0PiiCryptoRegressionTests(RentalTestBase):
             rp, rn = cur.fetchone()
         self.assertTrue(rp.startswith("enc:v2:"))
         self.assertTrue(rn.startswith("enc:v2:"))
+
+
+class P1CheckoutAndConcurrencyTests(RentalTestBase):
+    """Regresi P1 AUD-H02 (kunci jadwal checkout) & AUD-H09 (atomik checkout/cart merge)."""
+
+    def test_aud_h02_checkout_ignores_tampered_return_plan_date_and_enforces_overdue_fine(self):
+        cart = Cart.objects.create(user=self.customer)
+        services.add_item_to_cart(
+            cart, self.product, start_date=TOMORROW, duration_days=1, quantity=1
+        )
+        expected_return = TOMORROW + timedelta(days=2)
+        self.client.force_login(self.customer)
+
+        res = self.client.post(
+            reverse("rentals:checkout"),
+            {
+                "full_name": "Budi Santoso",
+                "phone_number": "081234567890",
+                "id_card_type": "KTP",
+                "id_card_number": "3301234567890001",
+                "pickup_plan_date": (TOMORROW + timedelta(days=30)).isoformat(),
+                "return_plan_date": (TOMORROW + timedelta(days=365)).isoformat(),
+                "payment_method": "TRANSFER_BCA",
+                "notes": "",
+            },
+        )
+        self.assertEqual(res.status_code, 302)
+        order = RentalOrder.objects.get(user=self.customer)
+        self.assertEqual(order.pickup_plan_date, TOMORROW)
+        self.assertEqual(order.return_plan_date, expected_return)
+        overdue_days, overdue_fine = services.calculate_overdue(
+            order, TOMORROW + timedelta(days=100)
+        )
+        self.assertGreater(overdue_days, 90)
+        self.assertGreater(overdue_fine, 0)
+
+    def test_aud_h02_stale_past_cart_item_blocked_at_checkout(self):
+        cart = Cart.objects.create(user=self.customer)
+        CartItem.objects.create(
+            cart=cart,
+            product=self.product,
+            start_date=date.today() - timedelta(days=1),
+            duration_days=1,
+            quantity=1,
+        )
+        self.assertTrue(services.cart_is_valid(cart))
+        self.client.force_login(self.customer)
+        res = self.client.post(
+            reverse("rentals:checkout"),
+            {
+                "full_name": "Budi Santoso",
+                "phone_number": "081234567890",
+                "id_card_type": "KTP",
+                "id_card_number": "3301234567890001",
+                "payment_method": "TRANSFER_BCA",
+                "notes": "",
+            },
+        )
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(RentalOrder.objects.count(), 0)
+
+    def test_aud_h09_create_order_from_cart_is_atomic_and_rejects_second_call_on_empty_cart(self):
+        cart = Cart.objects.create(user=self.customer)
+        services.add_item_to_cart(
+            cart, self.product, start_date=TOMORROW, duration_days=1, quantity=1
+        )
+        payload = {
+            "full_name": "Budi Santoso",
+            "phone_number": "081234567890",
+            "id_card_type": RentalOrder.IdCardType.KTP,
+            "id_card_number": "3301234567890001",
+            "pickup_plan_date": TOMORROW + timedelta(days=10),
+            "return_plan_date": TOMORROW + timedelta(days=90),
+        }
+        order1 = services.create_order_from_cart(cart, self.customer, payload)
+        self.assertEqual(order1.pickup_plan_date, TOMORROW)
+        self.assertEqual(order1.return_plan_date, TOMORROW + timedelta(days=2))
+        with self.assertRaises(CartError):
+            services.create_order_from_cart(cart, self.customer, payload)
+        self.assertEqual(RentalOrder.objects.count(), 1)
 
