@@ -21,7 +21,13 @@ from django.views.decorators.http import require_http_methods
 from config.crypto import build_nik_lookup_q, build_phone_lookup_q
 
 from . import ratelimit
-from .forms import LoginForm, PasswordChangeForm, ProfileForm, RegistrationForm
+from .forms import (
+    MAX_IDENTIFIER,
+    LoginForm,
+    PasswordChangeForm,
+    ProfileForm,
+    RegistrationForm,
+)
 from .models import SecurityEvent
 from .permissions import role_required
 from .roles import (
@@ -194,7 +200,7 @@ def login_view(request):
 
         # Akun yang cocok dengan identifier (bila ada). Dipakai untuk rate limit per-user & lockout.
         known = None
-        if identifier:
+        if identifier and len(identifier) <= MAX_IDENTIFIER:
             known = (
                 User.objects.filter(username__iexact=identifier).first()
                 or User.objects.filter(email__iexact=identifier).first()
@@ -728,6 +734,7 @@ def admin_user_manage(request, user_id):
                             "locked_until",
                         ]
                     )
+                    ratelimit.login_reset("", "", user_pk=target.pk)
                     log_event(
                         request,
                         SecurityEvent.PASSWORD_CHANGED,

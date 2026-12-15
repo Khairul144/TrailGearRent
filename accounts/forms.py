@@ -12,6 +12,7 @@ from .validators import PHONE_PATTERN, validate_phone_number
 
 User = get_user_model()
 
+MAX_IDENTIFIER = 254
 MAX_PASSWORD = 128
 MIN_PASSWORD = 8
 
@@ -128,7 +129,7 @@ class RegistrationForm(forms.ModelForm):
 class LoginForm(forms.Form):
     """Form login: identifier = username atau email."""
 
-    username = forms.CharField(max_length=254)
+    username = forms.CharField(max_length=MAX_IDENTIFIER)
     password = forms.CharField(max_length=MAX_PASSWORD, strip=False)
 
 

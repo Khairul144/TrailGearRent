@@ -12,7 +12,7 @@ from django.contrib.auth import get_user_model
 from django.contrib.auth.backends import ModelBackend
 from django.db.models import Q
 
-from .forms import MAX_PASSWORD
+from .forms import MAX_IDENTIFIER, MAX_PASSWORD
 
 
 class EmailOrUsernameBackend(ModelBackend):
@@ -21,13 +21,13 @@ class EmailOrUsernameBackend(ModelBackend):
 
         if username is None:
             username = kwargs.get(UserModel.USERNAME_FIELD)
-        if not username or password is None:
+        if not username or not password:
             return None
         if len(str(password)) > MAX_PASSWORD:
             return None
 
         identifier = username.strip()
-        if not identifier:
+        if not identifier or len(identifier) > MAX_IDENTIFIER:
             return None
 
         user = (

@@ -2782,6 +2782,106 @@ class P1UnifiedAdminLoginTests(BaseAuthTest):
         self.assertEqual(prod.available_stock, 4)
 
 
+class P1PreMergeLowFixesTests(BaseAuthTest):
+    """Regresi pre-merge LOW-01, LOW-02, LOW-03."""
+
+    def test_low_01_overlong_login_identifier_skips_user_db_lookup_and_bumps_ip_ratelimit(self):
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+        from accounts import ratelimit
+
+        long_ident = "a" * 300
+        with CaptureQueriesContext(connection) as ctx:
+            res = self.client.post(
+                reverse("accounts:login"),
+                {"username": long_ident, "password": GOOD_PASSWORD},
+            )
+        self.assertEqual(res.status_code, 200)
+        user_selects = [
+            q["sql"]
+            for q in ctx.captured_queries
+            if "accounts_user" in q["sql"] and q["sql"].lstrip().upper().startswith("SELECT")
+        ]
+        self.assertEqual(user_selects, [])
+
+        # Flood identifier panjang tetap naikkan IP RL sampai 429
+        for _ in range(settings.RATE_LIMIT_LOGIN_ATTEMPTS - 1):
+            self.client.post(
+                reverse("accounts:login"),
+                {"username": long_ident, "password": GOOD_PASSWORD},
+            )
+        blocked = self.client.post(
+            reverse("accounts:login"),
+            {"username": long_ident, "password": GOOD_PASSWORD},
+        )
+        self.assertEqual(blocked.status_code, 429)
+
+        # Identifier valid dengan spasi di tepi tetap bisa login setelah .strip()
+        ratelimit.reset_all()
+        user = self.make_user(username="strip_ok", email="strip_ok@example.com")
+        ok = self.client.post(
+            reverse("accounts:login"),
+            {"username": f"  {user.username}  ", "password": GOOD_PASSWORD},
+        )
+        self.assertEqual(ok.status_code, 302)
+
+    def test_low_02_admin_reset_password_clears_per_user_ratelimit_without_clearing_attacker_ip(self):
+        from accounts import ratelimit
+        from accounts.roles import ROLE_ADMIN, ROLE_CUSTOMER, assign_role
+
+        admin_u = self.make_user(username="adm_low02", email="adm_low02@example.com", is_staff=True)
+        assign_role(admin_u, ROLE_ADMIN)
+        victim = self.make_user(username="vic_low02", email="vic_low02@example.com")
+        assign_role(victim, ROLE_CUSTOMER)
+
+        attacker_ip = "203.0.113.55"
+        # Penuhi batas per-user (distribusi IP) & batas IP penyerang
+        for idx in range(settings.RATE_LIMIT_LOGIN_USER_ATTEMPTS):
+            ratelimit.login_bump(f"198.51.100.{idx + 1}", victim.username, user_pk=victim.pk)
+        for _ in range(settings.RATE_LIMIT_LOGIN_ATTEMPTS):
+            ratelimit.login_bump(attacker_ip, "other_target")
+        self.assertTrue(ratelimit.login_blocked("192.0.2.10", victim.username, user_pk=victim.pk))
+        self.assertTrue(ratelimit.login_blocked(attacker_ip, "other_target"))
+
+        self.client.force_login(admin_u)
+        new_pw = "Baru!Aman2027"
+        res = self.client.post(
+            reverse("accounts:admin_user_manage", args=[victim.pk]),
+            {
+                "action": "reset_password",
+                "new_password": new_pw,
+                "new_password_confirmation": new_pw,
+            },
+        )
+        self.assertEqual(res.status_code, 302)
+
+        # Counter per-user bersih sehingga korban bisa login dari IP bersih; IP penyerang tetap diblokir
+        self.assertFalse(ratelimit.login_blocked("192.0.2.10", victim.username, user_pk=victim.pk))
+        self.assertTrue(ratelimit.login_blocked(attacker_ip, "other_target"))
+
+        self.client.logout()
+        login_res = self.client.post(
+            reverse("accounts:login"),
+            {"username": victim.username, "password": new_pw},
+            REMOTE_ADDR="192.0.2.10",
+        )
+        self.assertEqual(login_res.status_code, 302)
+
+    def test_low_03_backend_rejects_empty_password_and_overlong_identifier_without_argon2(self):
+        from unittest.mock import patch
+        from django.contrib.auth import authenticate
+
+        user = self.make_user(username="empty_be_u", email="empty_be@example.com")
+        with patch.object(
+            User, "check_password", side_effect=AssertionError("check_password must not run")
+        ), patch.object(
+            User, "set_password", side_effect=AssertionError("set_password must not run")
+        ):
+            self.assertIsNone(authenticate(username=user.username, password=""))
+            self.assertIsNone(authenticate(username="tidak_ada_user_low03", password=""))
+            self.assertIsNone(authenticate(username="x" * 300, password=GOOD_PASSWORD))
+
+
 
 
 
