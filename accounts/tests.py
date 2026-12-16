@@ -3015,6 +3015,76 @@ class TemplateInlineScriptAuditTests(TestCase):
                 )
 
 
+class ContentSecurityPolicyHeaderTests(BaseAuthTest):
+    """Regresi Task 3: header Content-Security-Policy ketat (script-src 'self')."""
+
+    @staticmethod
+    def _parse_csp(header_value: str) -> dict[str, list[str]]:
+        directives = {}
+        for raw_part in (header_value or "").split(";"):
+            part = raw_part.strip()
+            if not part:
+                continue
+            tokens = part.split()
+            directives[tokens[0].lower()] = tokens[1:]
+        return directives
+
+    def _assert_strict_csp(self, resp):
+        header = resp.headers.get("Content-Security-Policy")
+        self.assertTrue(bool(header), "Header Content-Security-Policy harus ada pada response.")
+        csp = self._parse_csp(header)
+        self.assertEqual(csp.get("default-src"), ["'self'"])
+        self.assertEqual(csp.get("script-src"), ["'self'"])
+        self.assertNotIn("'unsafe-inline'", csp.get("script-src", []))
+        self.assertNotIn("'unsafe-eval'", csp.get("script-src", []))
+        self.assertIn("'self'", csp.get("style-src", []))
+        self.assertIn("'unsafe-inline'", csp.get("style-src", []))
+        self.assertIn("'self'", csp.get("img-src", []))
+        self.assertIn("data:", csp.get("img-src", []))
+        self.assertEqual(csp.get("font-src"), ["'self'"])
+        self.assertEqual(csp.get("connect-src"), ["'self'"])
+        self.assertEqual(csp.get("object-src"), ["'none'"])
+        self.assertEqual(csp.get("base-uri"), ["'self'"])
+        self.assertEqual(csp.get("form-action"), ["'self'"])
+        self.assertEqual(csp.get("frame-ancestors"), ["'none'"])
+
+    def test_strict_csp_header_present_on_public_auth_and_error_pages(self):
+        for url, expected_status in (
+            (reverse("home"), 200),
+            (reverse("accounts:login"), 200),
+            (reverse("accounts:register"), 200),
+            (reverse("catalog:product_list"), 200),
+            (reverse("rentals:cart_detail"), 200),
+            ("/halaman-tidak-ada-csp/", 404),
+        ):
+            with self.subTest(url=url):
+                resp = self.client.get(url)
+                self.assertEqual(resp.status_code, expected_status)
+                self._assert_strict_csp(resp)
+
+    def test_strict_csp_header_present_on_authenticated_admin_dashboard(self):
+        import re
+        from accounts.roles import ROLE_ADMIN, assign_role
+
+        admin_u = self.make_user(username="adm_csp", email="adm_csp@example.com", is_staff=True)
+        assign_role(admin_u, ROLE_ADMIN)
+        self.client.force_login(admin_u)
+
+        resp = self.client.get(reverse("accounts:admin_dashboard"))
+        self.assertEqual(resp.status_code, 200)
+        self._assert_strict_csp(resp)
+
+        html = resp.content.decode("utf-8")
+        srcs = re.findall(r'<script\b[^>]*\bsrc=["\']([^"\']+)["\']', html, flags=re.I)
+        static_srcs = [s for s in srcs if "/static/" in s]
+        self.assertGreaterEqual(len(static_srcs), 3)
+        for src in static_srcs:
+            self.assertTrue(
+                src.endswith(f"?v={settings.STATIC_ASSET_VERSION}"),
+                f"Script {src} di /dashboard/admin/ belum membawa ?v={settings.STATIC_ASSET_VERSION}",
+            )
+
+
 
 
 
