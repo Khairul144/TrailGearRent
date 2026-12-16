@@ -267,29 +267,6 @@ updateReturnDate();
 renderDurasiList();
 renderCalendar(viewYear, viewMonth);
 
-// ---------- Dropdown kategori ----------
-const kategoriItem = document.getElementById("kategoriItem");
-if (kategoriItem) {
-  const link = kategoriItem.querySelector(".nav-link");
-  link.addEventListener("click", e => {
-    e.preventDefault();
-    kategoriItem.classList.toggle("open");
-  });
-  // hover di desktop
-  kategoriItem.addEventListener("mouseenter", () => {
-    kategoriItem.classList.add("open");
-  });
-  kategoriItem.addEventListener("mouseleave", () => {
-    kategoriItem.classList.remove("open");
-  });
-  // tutup jika klik di luar
-  document.addEventListener("click", e => {
-    if (!kategoriItem.contains(e.target)) {
-      kategoriItem.classList.remove("open");
-    }
-  });
-}
-
 // ---------- Sticky header + scroll-top ----------
 const header = document.getElementById("header");
 const scrollTop = document.getElementById("scrollTop");
@@ -301,19 +278,6 @@ function onScroll() {
 window.addEventListener("scroll", onScroll, { passive: true });
 onScroll();
 scrollTop.addEventListener("click", () => window.scrollTo({ top: 0, behavior: "smooth" }));
-
-// ---------- Hamburger (mobile) ----------
-const hamburger = document.getElementById("hamburger");
-const mainNav = document.getElementById("mainNav");
-if (hamburger) {
-  hamburger.addEventListener("click", e => {
-    e.stopPropagation();
-    mainNav.classList.toggle("open");
-  });
-  document.addEventListener("click", e => {
-    if (!mainNav.contains(e.target)) mainNav.classList.remove("open");
-  });
-}
 
 // ---------- Fade-in on scroll (pengganti wow.js) ----------
 const io = new IntersectionObserver(entries => {

@@ -55,7 +55,7 @@
         <div class="toolbar">
           <form method="get" class="sort-form">
             <label for="statusFilter">Status</label>
-            <select id="statusFilter" name="status" onchange="this.form.submit()">
+            <select id="statusFilter" name="status" data-auto-submit>
               <option value="">Aktif / perlu tindakan</option>
               {% for value, label in statuses %}
                 <option value="{{ value }}" {% if selected_status == value %}selected{% endif %}>{{ label }}</option>

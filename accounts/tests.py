@@ -2935,6 +2935,86 @@ class P2LegacyHashUpgradeTests(BaseAuthTest):
         )
 
 
+class TemplateInlineScriptAuditTests(TestCase):
+    """Regresi Task 2: seluruh template ter-track bebas inline <script> dan atribut on*=."""
+
+    def test_no_tracked_template_contains_inline_script_or_inline_event_handlers(self):
+        import re
+        from pathlib import Path
+        from django.conf import settings
+
+        tpl_root = Path(settings.BASE_DIR) / "templates"
+        inline_scripts = []
+        inline_handlers = []
+
+        for html_file in sorted(tpl_root.rglob("*.html")):
+            if "honeypot" in html_file.parts:
+                continue
+            rel = str(html_file.relative_to(settings.BASE_DIR))
+            text = html_file.read_text(encoding="utf-8")
+
+            for m in re.finditer(r"<script\b([^>]*)>", text, flags=re.I):
+                attrs = m.group(1)
+                if not re.search(r'\bsrc\s*=', attrs, flags=re.I) and not re.search(
+                    r'\btype\s*=\s*["\']application/json["\']', attrs, flags=re.I
+                ):
+                    inline_scripts.append(f"{rel}:{text[:m.start()].count(chr(10)) + 1}")
+
+            for m in re.finditer(r"<[^>]*?\s(on[a-z]+)\s*=", text, flags=re.I):
+                inline_handlers.append(
+                    f"{rel}:{text[:m.start()].count(chr(10)) + 1} ({m.group(1)})"
+                )
+
+        self.assertEqual(inline_scripts, [], f"Inline <script> masih ada: {inline_scripts}")
+        self.assertEqual(inline_handlers, [], f"Inline event handler masih ada: {inline_handlers}")
+
+    def test_ui_common_loaded_before_loader_and_main_js_has_no_duplicate_nav_bindings(self):
+        from pathlib import Path
+        from django.conf import settings
+
+        base = Path(settings.BASE_DIR)
+        loader_tpl = (base / "templates/partials/loader.html").read_text(encoding="utf-8")
+        ui_pos = loader_tpl.find("assets/js/ui-common.js")
+        loader_pos = loader_tpl.find("assets/js/loader.js")
+        self.assertGreaterEqual(ui_pos, 0, "ui-common.js belum dimuat di partials/loader.html")
+        self.assertGreater(loader_pos, ui_pos, "ui-common.js harus dimuat sebelum loader.js")
+
+        main_js = (base / "static/assets/js/main.js").read_text(encoding="utf-8")
+        self.assertNotIn("kategoriItem", main_js)
+        self.assertNotIn("hamburger", main_js)
+
+    def test_external_js_modules_exist_and_have_valid_syntax(self):
+        import shutil
+        import subprocess
+        from pathlib import Path
+        from django.conf import settings
+
+        js_dir = Path(settings.BASE_DIR) / "static/assets/js"
+        required = (
+            "main.js",
+            "ui-common.js",
+            "auth-forms.js",
+            "scan-lookup.js",
+            "return-inspection.js",
+        )
+        node_bin = shutil.which("node")
+        for name in required:
+            path = js_dir / name
+            self.assertTrue(path.is_file(), f"Berkas JS tidak ditemukan: {path}")
+            if node_bin:
+                proc = subprocess.run(
+                    [node_bin, "--check", str(path)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(
+                    proc.returncode,
+                    0,
+                    f"Syntax error di {name}: {proc.stderr or proc.stdout}",
+                )
+
+
 
 
 

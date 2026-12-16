@@ -246,29 +246,6 @@
 
   <div class="dash-overlay" id="dashOverlay"></div>
 
-  <script>
-    (function () {
-      const t = document.getElementById("dashToggle");
-      const side = document.getElementById("dashSide");
-      const ov = document.getElementById("dashOverlay");
-      if (t && side) t.addEventListener("click", () => { side.classList.toggle("open"); if (ov) ov.classList.toggle("show"); });
-      if (ov) ov.addEventListener("click", () => { side.classList.remove("open"); ov.classList.remove("show"); });
-    })();
-    (function () {
-      const item = document.getElementById("accountItem");
-      if (!item) return;
-      const toggle = document.getElementById("accountToggle");
-      const open = () => { item.classList.add("open"); toggle.setAttribute("aria-expanded", "true"); };
-      const close = () => { item.classList.remove("open"); toggle.setAttribute("aria-expanded", "false"); };
-      item.addEventListener("mouseenter", () => { if (window.innerWidth > 991) open(); });
-      item.addEventListener("mouseleave", () => { if (window.innerWidth > 991) close(); });
-      toggle.addEventListener("click", e => {
-        e.preventDefault(); e.stopPropagation();
-        if (window.innerWidth <= 991) item.classList.contains("open") ? close() : open();
-      });
-      document.addEventListener("click", e => { if (!item.contains(e.target)) close(); });
-    })();
-  </script>
   {% include "partials/loader.html" %}
 </body>
 </html>
