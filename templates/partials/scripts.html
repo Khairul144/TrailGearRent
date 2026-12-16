@@ -1,6 +1,6 @@
 {% load static %}
-  <script src="{% static 'assets/js/main.js' %}"></script>
-  <script src="{% static 'assets/js/cart-add.js' %}"></script>
+  <script src="{% static 'assets/js/main.js' %}?v={{ static_version }}"></script>
+  <script src="{% static 'assets/js/cart-add.js' %}?v={{ static_version }}"></script>
   <script>
     // Dropdown akun: hover di desktop, klik di mobile
     (function () {

@@ -144,6 +144,6 @@
 
   {% include "partials/footer.html" %}
   {% include "partials/scripts.html" %}
-  <script src="{% static 'assets/js/catalog.js' %}"></script>
+  <script src="{% static 'assets/js/catalog.js' %}?v={{ static_version }}"></script>
 </body>
 </html>

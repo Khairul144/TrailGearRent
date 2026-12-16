@@ -16,8 +16,8 @@ const TESTIMONIALS = [
 // ---------- Render testimoni (2x seperti loop asli) ----------
 const testiSlider = document.getElementById("testiSlider");
 if (testiSlider) {
-  const star = '<img src="assets/img/icons/star-black.svg" alt="Bintang">';
-  const avatar = "assets/img/avatar/avatar.jpg";
+  const star = '<img src="/static/assets/img/icons/star-black.svg" alt="Bintang">';
+  const avatar = "/static/assets/img/avatar/avatar.jpg";
   const card = t => `
     <div class="card-testimonial wow">
       <div class="testi-stars">${star.repeat(5)}</div>

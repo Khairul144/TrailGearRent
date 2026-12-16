@@ -38,7 +38,7 @@
 
   {% include "partials/footer.html" %}
   {% include "partials/scripts.html" %}
-  <script src="{% static 'assets/js/rentals.js' %}"></script>
+  <script src="{% static 'assets/js/rentals.js' %}?v={{ static_version }}"></script>
   {% block extra_scripts %}{% endblock %}
 </body>
 </html>

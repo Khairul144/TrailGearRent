@@ -394,3 +394,55 @@ class P1CatalogAdminAndSafeImageTests(TestCase):
         )
         with self.assertRaises(ValidationError):
             svg_prod.full_clean()
+
+
+class FrontendAssetAndMetadataTests(TestCase):
+    """Regresi Task 1: bug path main.js, meta description Cilacap-Banyumas, & cache-busting JS."""
+
+    def test_home_meta_description_uses_cilacap_banyumas_not_jadetabek(self):
+        resp = self.client.get(reverse("home"))
+        self.assertEqual(resp.status_code, 200)
+        html = resp.content.decode("utf-8")
+        self.assertNotIn("JADETABEK", html)
+        self.assertIn("Cilacap-Banyumas", html)
+        self.assertRegex(
+            html,
+            r'<meta\s+name="description"\s+content="[^"]*Cilacap-Banyumas[^"]*"',
+        )
+
+    def test_main_js_uses_absolute_static_paths_for_testimonial_assets(self):
+        from pathlib import Path
+        from django.conf import settings
+
+        base = Path(settings.BASE_DIR)
+        main_js = (base / "static/assets/js/main.js").read_text(encoding="utf-8")
+        self.assertIn("/static/assets/img/icons/star-black.svg", main_js)
+        self.assertIn("/static/assets/img/avatar/avatar.jpg", main_js)
+        self.assertNotIn('src="assets/img/', main_js)
+        self.assertNotIn('"assets/img/', main_js)
+        self.assertTrue((base / "static/assets/img/icons/star-black.svg").is_file())
+        self.assertTrue((base / "static/assets/img/avatar/avatar.jpg").is_file())
+
+    def test_rendered_script_tags_include_static_version_query(self):
+        import re
+        from django.conf import settings
+
+        ver = getattr(settings, "STATIC_ASSET_VERSION", "")
+        self.assertTrue(bool(ver), "STATIC_ASSET_VERSION harus diset di settings.")
+
+        for url in (
+            reverse("home"),
+            reverse("catalog:product_list"),
+            reverse("rentals:cart_detail"),
+        ):
+            resp = self.client.get(url)
+            self.assertEqual(resp.status_code, 200)
+            html = resp.content.decode("utf-8")
+            srcs = re.findall(r'<script\b[^>]*\bsrc=["\']([^"\']+)["\']', html, flags=re.I)
+            static_srcs = [s for s in srcs if "/static/" in s]
+            self.assertGreaterEqual(len(static_srcs), 3, f"Script static kurang di {url}")
+            for src in static_srcs:
+                self.assertTrue(
+                    src.endswith(f"?v={ver}"),
+                    f"Script {src} di {url} belum memiliki ?v={ver}",
+                )
