@@ -2290,3 +2290,48 @@ class P1ErrorAndFrontendRegressionTests(TestCase):
             self.assertIn("getFullYear", content, f"Belum memakai format lokal di {rel}")
 
 
+class P2DbHardeningTests(RentalTestBase):
+    """Pengujian P2 Database Hardening (AUD-H12, AUD-H13)."""
+
+    def test_aud_h12_maker_checker_db_trigger_blocks_self_return_at_sql_level(self):
+        from django.db import DatabaseError, connection, transaction
+
+        if connection.vendor != "postgresql":
+            self.skipTest("Trigger database Maker-Checker hanya aktif di PostgreSQL.")
+
+        order = self.make_order(user=self.customer, status=RentalOrder.Status.DIAMBIL)
+
+        with self.assertRaises(DatabaseError) as ctx:
+            with transaction.atomic():
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        "UPDATE rentals_rental_order SET returned_by_staff_id = %s WHERE id = %s",
+                        [self.customer.pk, order.pk],
+                    )
+
+        sqlstate = getattr(getattr(ctx.exception, "__cause__", None), "sqlstate", None)
+        self.assertEqual(sqlstate, "42501")
+        self.assertIn("Maker-Checker Violation", str(ctx.exception))
+
+        # Checker berbeda tetap diizinkan pada level SQL
+        with transaction.atomic():
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "UPDATE rentals_rental_order SET returned_by_staff_id = %s WHERE id = %s",
+                    [self.cashier.pk, order.pk],
+                )
+        order.refresh_from_db()
+        self.assertEqual(order.returned_by_staff_id, self.cashier.pk)
+
+        # Reset NULL tetap diizinkan
+        with transaction.atomic():
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "UPDATE rentals_rental_order SET returned_by_staff_id = NULL WHERE id = %s",
+                    [order.pk],
+                )
+        order.refresh_from_db()
+        self.assertIsNone(order.returned_by_staff_id)
+
+
+

@@ -2882,6 +2882,60 @@ class P1PreMergeLowFixesTests(BaseAuthTest):
             self.assertIsNone(authenticate(username="x" * 300, password=GOOD_PASSWORD))
 
 
+class P2LegacyHashUpgradeTests(BaseAuthTest):
+    """Pengujian P2 AUD-M20: rotasi password hash PBKDF2 legacy ke Argon2id."""
+
+    def test_aud_m20_legacy_pbkdf2_migration_expires_password_and_login_upgrades_to_argon2(self):
+        import importlib
+        from datetime import timedelta
+        from django.apps import apps
+        from django.contrib.auth.hashers import PBKDF2PasswordHasher
+        from django.utils import timezone
+
+        legacy_hash = PBKDF2PasswordHasher().encode(GOOD_PASSWORD, salt="p2legacysalt")
+        self.assertTrue(legacy_hash.startswith("pbkdf2_"))
+
+        legacy_u = self.make_user(username="legacy_m20", email="legacy_m20@example.com")
+        User.objects.filter(pk=legacy_u.pk).update(
+            password=legacy_hash,
+            password_changed_at=timezone.now(),
+        )
+        modern_u = self.make_user(username="modern_m20", email="modern_m20@example.com")
+        modern_ts = timezone.now() - timedelta(days=1)
+        User.objects.filter(pk=modern_u.pk).update(password_changed_at=modern_ts)
+
+        mod = importlib.import_module("accounts.migrations.0016_expire_legacy_pbkdf2_passwords")
+        mod.expire_legacy_pbkdf2_passwords(apps, schema_editor=None)
+
+        legacy_u.refresh_from_db()
+        modern_u.refresh_from_db()
+
+        self.assertTrue(legacy_u.is_active)
+        self.assertTrue(legacy_u.password_expired)
+        self.assertFalse(modern_u.password_expired)
+        self.assertEqual(modern_u.password_changed_at, modern_ts)
+
+        # Login pertama memverifikasi PBKDF2 lalu otomatis meng-upgrade hash ke Argon2id
+        login_res = self.client.post(
+            reverse("accounts:login"),
+            {"username": legacy_u.username, "password": GOOD_PASSWORD},
+        )
+        self.assertEqual(login_res.status_code, 302)
+
+        legacy_u.refresh_from_db()
+        self.assertTrue(legacy_u.password.startswith("argon2$"))
+        self.assertTrue(legacy_u.password_expired)
+
+        # Request berikutnya dipaksa rotasi password oleh PasswordExpiryMiddleware
+        home_res = self.client.get(reverse("home"))
+        self.assertEqual(home_res.status_code, 302)
+        self.assertEqual(
+            home_res["Location"],
+            f"{reverse('accounts:password_change')}?expired=1",
+        )
+
+
+
 
 
 
