@@ -28,6 +28,7 @@ media/
 backup_data_local.json
 *.json.bak
 *.sql
+!scripts/pg_hardening_p2.sql
 *.dump
 *.enc
 *.bak

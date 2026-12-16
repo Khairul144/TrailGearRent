@@ -2333,5 +2333,119 @@ class P2DbHardeningTests(RentalTestBase):
         order.refresh_from_db()
         self.assertIsNone(order.returned_by_staff_id)
 
+    def test_aud_h12_hardening_sql_transfers_owners_and_enforces_append_only(self):
+        from pathlib import Path
+        from django.conf import settings
+        from django.db import DatabaseError, connection, transaction
+
+        sql_path = Path(settings.BASE_DIR) / "scripts" / "pg_hardening_p2.sql"
+        sql_script = sql_path.read_text(encoding="utf-8")
+
+        if connection.vendor != "postgresql":
+            self.skipTest("Script hardening PostgreSQL hanya dijalankan di PostgreSQL.")
+
+        # Idempoten: eksekusi dua kali tanpa error
+        with connection.cursor() as cursor:
+            cursor.execute(sql_script)
+            cursor.execute(sql_script)
+
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT count(*)
+                FROM pg_class c
+                JOIN pg_namespace n ON n.oid = c.relnamespace
+                JOIN pg_roles r ON r.oid = c.relowner
+                WHERE n.nspname = 'public'
+                  AND c.relkind IN ('r', 'p', 'S')
+                  AND r.rolname <> 'postgres'
+                """
+            )
+            non_postgres_owned = cursor.fetchone()[0]
+        self.assertEqual(non_postgres_owned, 0)
+
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT EXISTS (
+                    SELECT 1
+                    FROM pg_database d,
+                         aclexplode(COALESCE(d.datacl, acldefault('d', d.datdba))) a
+                    WHERE d.datname = current_database()
+                      AND a.grantee = 0
+                )
+                """
+            )
+            public_has_db_priv = cursor.fetchone()[0]
+        self.assertFalse(public_has_db_priv)
+
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT tgname
+                FROM pg_trigger t
+                JOIN pg_class c ON c.oid = t.tgrelid
+                WHERE c.relname = 'rentals_rental_order'
+                  AND NOT t.tgisinternal
+                  AND t.tgname = 'trg_enforce_maker_checker_order'
+                """
+            )
+            self.assertIsNotNone(cursor.fetchone())
+
+        audit_tables = (
+            "accounts_securityevent",
+            "catalog_inventory_log",
+            "django_admin_log",
+        )
+        with connection.cursor() as cursor:
+            for tbl in audit_tables:
+                cursor.execute(
+                    "SELECT has_table_privilege('tg_user', %s, 'SELECT'), "
+                    "has_table_privilege('tg_user', %s, 'INSERT'), "
+                    "has_table_privilege('tg_user', %s, 'UPDATE'), "
+                    "has_table_privilege('tg_user', %s, 'DELETE'), "
+                    "has_table_privilege('tg_user', %s, 'TRUNCATE')",
+                    [tbl, tbl, tbl, tbl, tbl],
+                )
+                can_sel, can_ins, can_upd, can_del, can_trunc = cursor.fetchone()
+                self.assertTrue(can_sel, f"tg_user harus bisa SELECT pada {tbl}")
+                self.assertTrue(can_ins, f"tg_user harus bisa INSERT pada {tbl}")
+                self.assertFalse(can_upd, f"tg_user tidak boleh UPDATE pada {tbl}")
+                self.assertFalse(can_del, f"tg_user tidak boleh DELETE pada {tbl}")
+                self.assertFalse(can_trunc, f"tg_user tidak boleh TRUNCATE pada {tbl}")
+
+        order = self.make_order(user=self.customer, status=RentalOrder.Status.DIAMBIL)
+
+        # Verifikasi nyata sebagai role tg_user di level SQL
+        try:
+            with transaction.atomic():
+                with connection.cursor() as cursor:
+                    cursor.execute("SET LOCAL ROLE tg_user")
+                    cursor.execute("SELECT count(*) FROM accounts_user")
+                    self.assertGreaterEqual(cursor.fetchone()[0], 1)
+
+                    # Trigger Maker-Checker tetap aktif & dapat dieksekusi saat berjalan sebagai tg_user
+                    with self.assertRaises(DatabaseError) as trig_ctx:
+                        with transaction.atomic():
+                            cursor.execute(
+                                "UPDATE rentals_rental_order SET returned_by_staff_id = %s WHERE id = %s",
+                                [self.customer.pk, order.pk],
+                            )
+                    self.assertEqual(
+                        getattr(getattr(trig_ctx.exception, "__cause__", None), "sqlstate", None),
+                        "42501",
+                    )
+
+                    for tbl in audit_tables:
+                        with self.assertRaises(DatabaseError) as ctx:
+                            with transaction.atomic():
+                                cursor.execute(f"DELETE FROM {tbl}")
+                        sqlstate = getattr(getattr(ctx.exception, "__cause__", None), "sqlstate", None)
+                        self.assertEqual(sqlstate, "42501")
+        finally:
+            with connection.cursor() as cursor:
+                cursor.execute("RESET ROLE")
+
+
 
 
